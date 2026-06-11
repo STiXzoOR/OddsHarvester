@@ -221,6 +221,14 @@ def common_options(func):
         envvar="OH_REQUEST_DELAY",
         help="Delay in seconds between match requests (default: 1.0).",
     )
+    @click.option(
+        "--api-listing/--no-api-listing",
+        "use_api_listing",
+        default=None,
+        envvar="OH_API_LISTING",
+        help="Collect historic match links from the encrypted AJAX feed (render-free, ~100x faster, "
+        "kills the SPA render race); browser DOM scraping stays the fallback. Default off.",
+    )
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         return func(*args, **kwargs)

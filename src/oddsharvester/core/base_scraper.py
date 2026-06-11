@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 import json
 import logging
+import os
 import random
 import re
 from typing import Any
@@ -275,6 +276,7 @@ class BaseScraper:
         selection_manager: SelectionManager,
         preview_submarkets_only: bool = False,
         base_url: str | None = None,
+        use_api_listing: bool | None = None,
     ):
         """
         Args:
@@ -287,6 +289,10 @@ class BaseScraper:
             individual bookmaker details.
             base_url (str | None): Regional OddsPortal domain override (scheme+host). When None, the canonical
             https://www.oddsportal.com is used.
+            use_api_listing (bool | None): Collect historic match links from the encrypted AJAX feed (render-free,
+            ~100x faster, kills the render race) instead of DOM-scraping the SPA. The browser path stays the
+            fallback if the feed can't be read. None resolves from the OH_API_LISTING env var (truthy = on); see
+            core/listing_api.py.
         """
         self.logger = logging.getLogger(self.__class__.__name__)
         self.playwright_manager = playwright_manager
@@ -296,6 +302,9 @@ class BaseScraper:
         self.selection_manager = selection_manager
         self.preview_submarkets_only = preview_submarkets_only
         self.base_url = base_url
+        if use_api_listing is None:
+            use_api_listing = os.environ.get("OH_API_LISTING", "").strip().lower() in ("1", "true", "yes", "on")
+        self.use_api_listing = use_api_listing
 
     async def set_odds_format(self, page: Page, odds_format: OddsFormat = OddsFormat.DECIMAL_ODDS):
         """

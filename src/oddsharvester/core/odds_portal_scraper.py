@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Page
 
+from oddsharvester.core import listing_api
 from oddsharvester.core.base_scraper import BaseScraper
 from oddsharvester.core.odds_portal_selectors import OddsPortalSelectors
 from oddsharvester.core.scrape_result import ScrapeResult
@@ -118,9 +119,23 @@ class OddsPortalScraper(BaseScraper):
         base_url = await self._resolve_historic_results_url(page=current_page, candidates=url_candidates)
         await self._prepare_page_for_scraping(page=current_page)
 
-        # Collect match links page-by-page until a page adds nothing new
+        # Collect match links. Prefer the render-free encrypted-feed path when
+        # enabled (kills the SPA render race; ~100x faster for the listing); on
+        # ANY failure to read the feed, fall back to the browser DOM path so a
+        # rotated key / changed feed shape degrades instead of breaking.
         self.logger.info("Step 2: Collecting match links from all pages...")
-        link_result = await self._collect_match_links(base_url=base_url, max_pages=max_pages)
+        link_result = None
+        if self.use_api_listing:
+            try:
+                link_result = await self._collect_match_links_via_api(
+                    base_url=base_url, max_pages=max_pages, request_delay=request_delay
+                )
+                self.logger.info(f"API listing collected {len(link_result.links)} match links (render-free).")
+            except Exception as e:
+                self.logger.warning(f"API listing failed ({e}); falling back to the browser path.")
+                link_result = None
+        if link_result is None:
+            link_result = await self._collect_match_links(base_url=base_url, max_pages=max_pages)
 
         if link_result.failed_pages:
             self.logger.warning(f"Failed to collect links from pages: {link_result.failed_pages}")
@@ -392,6 +407,27 @@ class OddsPortalScraper(BaseScraper):
             self.logger.warning(f"Failed to collect links from pages: {result.failed_pages}")
 
         return result
+
+    async def _collect_match_links_via_api(
+        self, base_url: str, max_pages: int | None, request_delay: float
+    ) -> LinkCollectionResult:
+        """Render-free match-link collection via the encrypted AJAX feed
+        (``core.listing_api``). Returns the same ``LinkCollectionResult`` the
+        browser path produces; raises if the listing can't start (caller falls
+        back to the browser). No Playwright — plain urllib, so it can't hit the
+        SPA render race."""
+        api_result = await listing_api.collect_links_via_api(
+            base_url=base_url,
+            fetch_text=listing_api.urllib_fetch_text,
+            fetch_bytes=listing_api.urllib_fetch_bytes,
+            max_pages=max_pages,
+            request_delay=request_delay,
+        )
+        return LinkCollectionResult(
+            links=api_result.links,
+            successful_pages=api_result.successful_pages,
+            failed_pages=list(api_result.failed_pages or []),
+        )
 
     async def _collect_links_from_page(self, base_url: str, page_number: int) -> list[str]:
         """

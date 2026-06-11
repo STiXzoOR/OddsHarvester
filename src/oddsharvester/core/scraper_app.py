@@ -50,6 +50,7 @@ async def run_scraper(
     request_delay: float = DEFAULT_REQUEST_DELAY_S,
     concurrency_tasks: int = 3,
     include_started: bool = False,
+    use_api_listing: bool | None = None,
 ) -> ScrapeResult | None:
     """
     Runs the scraping process and handles execution.
@@ -109,6 +110,7 @@ async def run_scraper(
         selection_manager=selection_manager,
         preview_submarkets_only=preview_submarkets_only,
         base_url=base_url,
+        use_api_listing=use_api_listing,
     )
 
     try:
