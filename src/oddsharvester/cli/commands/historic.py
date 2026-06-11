@@ -81,6 +81,9 @@ def historic(ctx, **kwargs):
                 f"({scraped_data.stats.failed} failed, {scraped_data.stats.success_rate:.1f}% success rate)."
             )
             if scraped_data.failed:
+                breakdown = scraped_data.get_error_breakdown()
+                reasons = ", ".join(f"{error_type}={len(urls)}" for error_type, urls in sorted(breakdown.items()))
+                click.echo(f"Failure reasons: {reasons}", err=True)
                 click.echo(f"Failed URLs: {[f.url for f in scraped_data.failed]}", err=True)
         else:
             logger.error("Scraper did not return valid data.")

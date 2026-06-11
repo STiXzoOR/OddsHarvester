@@ -20,6 +20,14 @@ DEFAULT_MARKET_TIMEOUT_MS = 5000
 SCROLL_PAUSE_TIME_MS = 2000
 MARKET_SWITCH_WAIT_TIME_MS = 3000
 
+# Explicit content waits (ms)
+# Listing pages: wait until either an event row or a match-shaped anchor is
+# attached before extracting links (the SPA renders rows well after
+# domcontentloaded — see plans/006: identical commands returned 0 vs 50 links).
+MATCH_CONTENT_WAIT_TIMEOUT_MS = 15000
+# Match pages: wait for the bookmaker odds table before market extraction.
+ODDS_TABLE_SELECTOR_TIMEOUT_MS = 10000
+
 # Dynamic content wait (ms)
 DYNAMIC_CONTENT_WAIT_MS = 2000
 ODDS_FORMAT_WAIT_MS = 10000
@@ -48,7 +56,12 @@ PAGE_COLLECTION_DELAY_MAX_MS = 8000
 # PAGINATION CONSTANTS
 # =============================================================================
 
+# Hard safety cap on the page-by-page link-collection walk (overridable via
+# --max-pages). The walk normally stops earlier, when a page adds 0 new links.
 MAX_PAGINATION_PAGES = 50
+# Stop the walk after this many consecutive failed pages (site down / blocked)
+# rather than marching all the way to the hard cap.
+MAX_CONSECUTIVE_PAGE_FAILURES = 2
 
 # =============================================================================
 # RETRY CONSTANTS
@@ -59,8 +72,10 @@ OPERATION_RETRY_MAX_ATTEMPTS = 3
 OPERATION_RETRY_BASE_DELAY = 20.0
 OPERATION_RETRY_MAX_DELAY = 60.0
 
-# Match-level retries (for individual match scraping within extract_match_odds)
-MATCH_RETRY_MAX_ATTEMPTS = 2
+# Match-level retries (for individual match scraping within extract_match_odds).
+# 3 attempts = 2 retries; match pages fail mostly on render races (odds table /
+# react-event-header not attached yet), which a re-navigation usually fixes.
+MATCH_RETRY_MAX_ATTEMPTS = 3
 MATCH_RETRY_BASE_DELAY = 2.0
 MATCH_RETRY_MAX_DELAY = 30.0
 

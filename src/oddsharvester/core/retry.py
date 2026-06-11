@@ -33,6 +33,10 @@ TRANSIENT_ERROR_KEYWORDS = (
     "Navigation timeout",
     "TimeoutError",
     "Target closed",
+    # Render races on match pages: the SPA hadn't attached the element yet.
+    # A re-navigation usually fixes both, so they are worth retrying.
+    "react-event-header",
+    "Odds table not rendered",
 )
 
 

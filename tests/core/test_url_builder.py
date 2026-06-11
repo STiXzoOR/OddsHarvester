@@ -305,12 +305,15 @@ def test_get_league_url(sport, league, expected_url):
             "2024-2025",
             f"{ODDSPORTAL_BASE_URL}/football/bulgaria/parva-liga-2024-2025/results/",
         ),
-        # 2025-2026 is the current season (end_year == current_year), so no season suffix
+        # 2025-2026 may be current OR freshly archived — the suffixed archive
+        # URL is the first probe candidate either way (the old
+        # end_year == current_year heuristic returned the bare URL, which goes
+        # empty the moment the season finishes; see plans/006 defect 4)
         (
             "football",
             "bulgaria-parva-liga",
             "2025-2026",
-            f"{ODDSPORTAL_BASE_URL}/football/bulgaria/efbet-league/results/",
+            f"{ODDSPORTAL_BASE_URL}/football/bulgaria/efbet-league-2025-2026/results/",
         ),
         # No alias - current season uses canonical URL
         (
@@ -344,6 +347,96 @@ def test_get_league_url(sport, league, expected_url):
 def test_get_historic_matches_url_with_league_aliases(sport, league, season, expected_url):
     """Test that historic URLs correctly resolve league aliases for sponsor name changes."""
     assert URLBuilder.get_historic_matches_url(sport, league, season) == expected_url
+
+
+class TestGetHistoricMatchesUrlCandidates:
+    """Probe-candidate ordering for season URL resolution (plans/006 P5).
+
+    OddsPortal serves the in-progress season at the bare league URL and
+    archives finished seasons under a suffixed URL; the cutover moment is not
+    knowable from the calendar, so the suffixed URL is probed first and the
+    bare URL is only a fallback for seasons that could still be current.
+    """
+
+    EPL = f"{ODDSPORTAL_BASE_URL}/football/england/premier-league"
+
+    @staticmethod
+    def _current_year() -> int:
+        from datetime import UTC, datetime
+
+        return datetime.now(UTC).year
+
+    def test_past_season_has_no_bare_fallback(self):
+        """Falling back to the bare URL for an old season would silently
+        scrape the wrong season's data — only the archive URL is eligible."""
+        candidates = URLBuilder.get_historic_matches_url_candidates("football", "england-premier-league", "2021-2022")
+        assert candidates == [f"{self.EPL}-2021-2022/results/"]
+
+    def test_current_season_probes_suffixed_then_bare(self):
+        year = self._current_year()
+        season = f"{year - 1}-{year}"
+        candidates = URLBuilder.get_historic_matches_url_candidates("football", "england-premier-league", season)
+        assert candidates == [
+            f"{self.EPL}-{season}/results/",
+            f"{self.EPL}/results/",
+        ]
+
+    def test_current_single_year_season_probes_suffixed_then_bare(self):
+        year = self._current_year()
+        candidates = URLBuilder.get_historic_matches_url_candidates("football", "brazil-serie-a", str(year))
+        assert candidates == [
+            f"{ODDSPORTAL_BASE_URL}/football/brazil/serie-a-betano-{year}/results/",
+            f"{ODDSPORTAL_BASE_URL}/football/brazil/serie-a-betano/results/",
+        ]
+
+    def test_past_single_year_season_has_no_bare_fallback(self):
+        candidates = URLBuilder.get_historic_matches_url_candidates("tennis", "atp-tour", "2024")
+        assert candidates == [f"{ODDSPORTAL_BASE_URL}/tennis/atp-tour-2024/results/"]
+
+    def test_none_season_is_bare_only(self):
+        candidates = URLBuilder.get_historic_matches_url_candidates("football", "england-premier-league", None)
+        assert candidates == [f"{self.EPL}/results/"]
+
+    def test_current_literal_is_bare_only(self):
+        candidates = URLBuilder.get_historic_matches_url_candidates("football", "england-premier-league", "current")
+        assert candidates == [f"{self.EPL}/results/"]
+
+    def test_baseball_uses_start_year_suffix(self):
+        candidates = URLBuilder.get_historic_matches_url_candidates("baseball", "mlb", "2023-2024")
+        assert candidates == [f"{ODDSPORTAL_BASE_URL}/baseball/usa/mlb-2023/results/"]
+
+    def test_invalid_season_range_raises(self):
+        with pytest.raises(ValueError, match="Invalid season range"):
+            URLBuilder.get_historic_matches_url_candidates("football", "england-premier-league", "2023-2025")
+
+    def test_invalid_season_format_raises(self):
+        with pytest.raises(ValueError, match="Invalid season format"):
+            URLBuilder.get_historic_matches_url_candidates("football", "england-premier-league", "23-24")
+
+    def test_base_url_rebases_all_candidates(self):
+        year = self._current_year()
+        season = f"{year - 1}-{year}"
+        candidates = URLBuilder.get_historic_matches_url_candidates(
+            "football", "england-premier-league", season, base_url="https://www.centroquote.it"
+        )
+        assert candidates == [
+            f"https://www.centroquote.it/football/england/premier-league-{season}/results/",
+            "https://www.centroquote.it/football/england/premier-league/results/",
+        ]
+
+    def test_alias_applies_to_both_candidates(self):
+        year = self._current_year()
+        season = f"{year - 1}-{year}"
+        candidates = URLBuilder.get_historic_matches_url_candidates("football", "bulgaria-parva-liga", season)
+        assert candidates[0] == f"{ODDSPORTAL_BASE_URL}/football/bulgaria/efbet-league-{season}/results/"
+        assert candidates[1] == f"{ODDSPORTAL_BASE_URL}/football/bulgaria/efbet-league/results/"
+
+    def test_single_url_form_returns_first_candidate(self):
+        year = self._current_year()
+        season = f"{year - 1}-{year}"
+        assert URLBuilder.get_historic_matches_url("football", "england-premier-league", season) == (
+            f"{self.EPL}-{season}/results/"
+        )
 
 
 def test_get_league_url_invalid_sport():

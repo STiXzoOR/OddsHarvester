@@ -87,9 +87,15 @@ class OddsPortalSelectors:
     BOOKMAKER_LOGO_CSS = "img.bookmaker-logo"
     ODDS_BLOCK_CSS = "div.flex-center.flex-col.font-bold"
     ODDS_MOVEMENT_HEADER = "h3:text('Odds movement')"
+    # Match page is ready for market extraction once the bookmaker table header
+    # (scope marker, see BOOKMAKER_TABLE_HEADER_TESTID) or any bookmaker row is
+    # attached. Used as an explicit wait before parsing odds.
+    ODDS_TABLE_READY_CSS = "div[data-testid='bookmaker-table-header-line'], div.border-black-borders.flex.h-9"
 
     # Event listing — BeautifulSoup class pattern
     EVENT_ROW_CLASS_PATTERN = "^eventRow"
+    # Event listing — Playwright CSS selector (league-page row layout)
+    EVENT_ROW_CSS = "div[class*='eventRow']"
     # Per-row status indicators on the listing page (issue #58 / gotchas §9).
     # Both are required to detect started matches: live flips only time-item,
     # finished fills only game-status-box.

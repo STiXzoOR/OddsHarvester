@@ -32,12 +32,26 @@ SPORTS_LEAGUES_URLS_MAPPING = {
         "bulgaria-parva-liga": "https://www.oddsportal.com/football/bulgaria/efbet-league",
         "australia-a-league": "https://www.oddsportal.com/football/australia/a-league/",
         "greece-super-league": "https://www.oddsportal.com/football/greece/super-league/",
+        # Local additions (Cassandra, 2026-06-11): Cyprus + the international
+        # surfaces the CLV backtest needs. Same URL pattern as upstream slugs.
+        "cyprus-league": "https://www.oddsportal.com/football/cyprus/cyprus-league/",
+        # Archived-season pseudo-slugs (Cassandra): the tool maps a season that
+        # ends in the CURRENT year to the bare URL, but OddsPortal archives a
+        # finished season immediately — so finished seasons get explicit slugs.
+                "cyprus-league-2425": "https://www.oddsportal.com/football/cyprus/cyprus-league-2024-2025/",
+                        "world-cup-2022": "https://www.oddsportal.com/football/world/world-cup-2022/",
+        "wc-qualification-europe": "https://www.oddsportal.com/football/europe/world-cup-qualification/",
+        "international-friendlies": "https://www.oddsportal.com/football/world/international-friendly-matches/",
         "romania-superliga": "https://www.oddsportal.com/football/romania/superliga/",
         "saudi-professional-league": "https://www.oddsportal.com/football/saudi-arabia/saudi-professional-league/",
         "scotland-premiership": "https://www.oddsportal.com/football/scotland/premiership/",
         "switzerland-super-league": "https://www.oddsportal.com/football/switzerland/super-league/",
         "turkey-super-lig": "https://www.oddsportal.com/football/turkey/super-lig/",
         "world-cup": "https://www.oddsportal.com/football/world/world-cup",
+        # OddsPortal renamed the 2026 edition "world-championship" (the
+        # world-cup-2022 page's Next Matches tab points there) — Cassandra's
+        # weekly capture targets this slug with --season 2026.
+        "world-championship": "https://www.oddsportal.com/football/world/world-championship",
         "croatia-hnl": "https://www.oddsportal.com/football/croatia/hnl/",
         "czech-republic-chance-liga": "https://www.oddsportal.com/football/czech-republic/chance-liga/",
         "slovakia-nike-liga": "https://www.oddsportal.com/football/slovakia/nike-liga/",

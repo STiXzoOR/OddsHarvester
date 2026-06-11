@@ -10,13 +10,17 @@ import pytest
 from oddsharvester.core.base_scraper import (
     BaseScraper,
     _extract_fragment_match_id,
+    _is_match_link,
     _is_offscreen_row,
     _parse_date_header,
     _row_has_started,
 )
+from oddsharvester.core.exceptions import MarketExtractionError, ScraperError
 from oddsharvester.core.odds_portal_market_extractor import OddsPortalMarketExtractor
 from oddsharvester.core.odds_portal_scraper import OddsPortalScraper
 from oddsharvester.core.playwright_manager import PlaywrightManager
+from oddsharvester.core.retry import is_retryable_error
+from oddsharvester.core.scrape_result import ErrorType
 from oddsharvester.utils.constants import NAVIGATION_TIMEOUT_MS, ODDSPORTAL_BASE_URL
 from oddsharvester.utils.odds_format_enum import OddsFormat
 
@@ -152,48 +156,32 @@ async def test_set_odds_format_timeout(setup_base_scraper_mocks):
 
 
 @pytest.mark.asyncio
-@patch("oddsharvester.core.base_scraper.BeautifulSoup")
-@patch("oddsharvester.core.base_scraper.re")
-async def test_extract_match_links(re_mock, bs4_mock, setup_base_scraper_mocks):
-    """Test extracting match links from a page."""
+async def test_extract_match_links(setup_base_scraper_mocks):
+    """Match-shaped anchors inside event rows are kept; non-match anchors
+    (league self-link, root) are dropped."""
     mocks = setup_base_scraper_mocks
     scraper = mocks["scraper"]
     page_mock = mocks["page_mock"]
+    page_mock.content = AsyncMock(
+        return_value="""
+        <html><body>
+          <div class="eventRow">
+            <a href="/football/england/premier-league/arsenal-chelsea-abcd1234">M1</a>
+            <a href="/">root</a>
+            <a href="/football/england/premier-league/">league self-link</a>
+          </div>
+          <div class="eventRow">
+            <a href="/football/england/premier-league/liverpool-man-utd-efgh5678">M2</a>
+          </div>
+        </body></html>
+        """
+    )
 
-    # Mock BeautifulSoup and its methods
-    soup_mock = MagicMock()
-    bs4_mock.return_value = soup_mock
-
-    # Mock regex compile
-    pattern_mock = MagicMock()
-    re_mock.compile.return_value = pattern_mock
-
-    # Mock finding event rows and links
-    event_row1 = MagicMock()
-    event_row2 = MagicMock()
-
-    link1 = {"href": "/football/england/premier-league/arsenal-chelsea/abcd1234"}
-    link2 = {"href": "/football/england/premier-league/liverpool-man-utd/efgh5678"}
-    link3 = {"href": "/"}  # Should be filtered out
-
-    event_row1.find_all.return_value = [link1, link3]
-    event_row2.find_all.return_value = [link2]
-
-    soup_mock.find_all.return_value = [event_row1, event_row2]
-
-    # Call the method under test
     result = await scraper.extract_match_links(page=page_mock)
 
-    # Verify interactions
-    page_mock.content.assert_called_once()
-    bs4_mock.assert_called_once()
-    re_mock.compile.assert_called_once_with("^eventRow")
-    soup_mock.find_all.assert_called_once_with(class_=pattern_mock)
-
-    # Verify results
     expected_links = [
-        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/arsenal-chelsea/abcd1234",
-        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/liverpool-man-utd/efgh5678",
+        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/arsenal-chelsea-abcd1234",
+        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/liverpool-man-utd-efgh5678",
     ]
     assert sorted(result) == sorted(expected_links)
 
@@ -216,6 +204,180 @@ async def test_extract_match_links_error(bs4_mock, setup_base_scraper_mocks):
     assert result == []
 
 
+# -- _is_match_link href-shape recognition (plans/006 P2) --------------------
+
+
+class TestIsMatchLink:
+    """Unit tests for the layout-proof match-link href pattern.
+
+    URL shapes verified against live HAR fixtures (2026-06-11):
+      standard: /football/england/premier-league/leicester-brentford-xQ77QTN0/
+      h2h:      /football/h2h/brentford-xYe7DwID/leicester-KrrdAMyI/#xQ77QTN0
+    """
+
+    # -- accepted shapes --
+
+    def test_standard_match_page(self):
+        assert _is_match_link("/football/england/premier-league/leicester-brentford-xQ77QTN0/") is True
+
+    def test_standard_match_page_without_trailing_slash(self):
+        assert _is_match_link("/football/england/premier-league/leicester-brentford-xQ77QTN0") is True
+
+    def test_h2h_match_page_with_fragment(self):
+        assert _is_match_link("/football/h2h/brentford-xYe7DwID/leicester-KrrdAMyI/#xQ77QTN0") is True
+
+    def test_h2h_match_page_without_fragment(self):
+        assert _is_match_link("/baseball/h2h/kansas-city-royals-IL2QbgJ4/seattle-mariners-txYPhSac/") is True
+
+    def test_other_sports(self):
+        assert _is_match_link("/tennis/australia/atp-australian-open/djokovic-novak-lehecka-jiri-0ShOHpqe/") is True
+        assert _is_match_link("/handball/h2h/hsv-hamburg-2XSOzhbr/sc-magdeburg-t8qpYkr1/") is True
+
+    def test_all_digit_id_accepted(self):
+        assert _is_match_link("/football/spain/laliga/barcelona-leganes-12345678/") is True
+
+    # -- rejected shapes --
+
+    def test_root_rejected(self):
+        assert _is_match_link("/") is False
+
+    def test_league_self_link_rejected(self):
+        assert _is_match_link("/football/cyprus/cyprus-league/") is False
+
+    def test_standings_rejected(self):
+        assert _is_match_link("/football/cyprus/cyprus-league/standings/") is False
+
+    def test_outrights_rejected(self):
+        assert _is_match_link("/football/world/world-cup/outrights/") is False
+
+    def test_year_suffixed_league_rejected(self):
+        # "2022" after the last dash is 4 chars, not an 8-char id
+        assert _is_match_link("/football/world/world-cup-2022/") is False
+
+    def test_season_suffixed_league_results_rejected(self):
+        assert _is_match_link("/football/england/premier-league-2024-2025/results/") is False
+
+    def test_all_lowercase_dictionary_tail_rejected(self):
+        # "friendly" is 8 lowercase chars after a dash but contains no
+        # digit/uppercase — a real base62 id is all-lowercase with p ~= 0.1%
+        assert _is_match_link("/football/world/club-friendly/some-page-friendly/") is False
+
+    def test_too_few_segments_rejected(self):
+        # match-shaped tail but only 3 path segments (no league level)
+        assert _is_match_link("/football/england/arsenal-chelsea-abcd1234/") is False
+
+    def test_upcoming_matches_listing_rejected(self):
+        assert _is_match_link("/matches/football/2026-06-11/") is False
+
+    def test_empty_and_garbage_rejected(self):
+        assert _is_match_link("") is False
+        assert _is_match_link("#") is False
+        assert _is_match_link("https://[bad") is False
+
+
+# -- tournament-layout fallback (plans/006 defect 1) --------------------------
+
+_TOURNAMENT_HTML = """
+<html><body>
+  <div class="stage-group">
+    <h2>Final</h2>
+    <a href="/football/world/world-cup-2022/argentina-france-G2XVFvbe/">Argentina - France</a>
+  </div>
+  <div class="stage-group">
+    <h2>Semi-finals</h2>
+    <a href="/football/world/world-cup-2022/croatia-argentina-2VtsbLnp/">Croatia - Argentina</a>
+    <a href="/football/world/world-cup-2022/france-morocco-W4GRyDgM/">France - Morocco</a>
+    <a href="/football/world/world-cup-2022/croatia-argentina-2VtsbLnp/">duplicate</a>
+  </div>
+  <a href="/football/world/world-cup-2022/">league self-link</a>
+  <a href="/football/world/world-cup-2022/standings/">standings</a>
+  <a href="/football/world/world-cup-2022/outrights/">outrights</a>
+</body></html>
+"""
+
+
+@pytest.mark.asyncio
+async def test_extract_match_links_tournament_layout_without_event_rows(setup_base_scraper_mocks):
+    """Tournament pages group rows by stage and carry no `eventRow` class —
+    the document-wide href-pattern fallback must still find the match links
+    (and only the match links), deduplicated."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+    page_mock.content = AsyncMock(return_value=_TOURNAMENT_HTML)
+
+    result = await scraper.extract_match_links(page=page_mock)
+
+    assert result == [
+        f"{ODDSPORTAL_BASE_URL}/football/world/world-cup-2022/argentina-france-G2XVFvbe/",
+        f"{ODDSPORTAL_BASE_URL}/football/world/world-cup-2022/croatia-argentina-2VtsbLnp/",
+        f"{ODDSPORTAL_BASE_URL}/football/world/world-cup-2022/france-morocco-W4GRyDgM/",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_extract_match_links_fallback_skips_offscreen_ancestors(setup_base_scraper_mocks):
+    """The pattern fallback must skip anchors inside CSS-hidden containers
+    (issue #61 phantom duplicates)."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+    page_mock.content = AsyncMock(
+        return_value="""
+        <html><body>
+          <div style="position:absolute;left:-9999px;">
+            <a href="/football/world/world-cup-2022/phantom-match-Aonqhgqt/">phantom</a>
+          </div>
+          <div>
+            <a href="/football/world/world-cup-2022/real-match-G2XVFvbe/">real</a>
+          </div>
+        </body></html>
+        """
+    )
+
+    result = await scraper.extract_match_links(page=page_mock)
+
+    assert result == [f"{ODDSPORTAL_BASE_URL}/football/world/world-cup-2022/real-match-G2XVFvbe/"]
+
+
+@pytest.mark.asyncio
+async def test_extract_match_links_no_fallback_with_date_filter(setup_base_scraper_mocks):
+    """The pattern fallback needs row/date-header context it doesn't have, so
+    a date-filtered call on a rowless page returns [] rather than every
+    listed date."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+    page_mock.content = AsyncMock(return_value=_TOURNAMENT_HTML)
+
+    result = await scraper.extract_match_links(page=page_mock, date_filter=date(2026, 6, 11))
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_extract_match_links_fallback_not_used_when_rows_have_links(setup_base_scraper_mocks):
+    """When event rows yield links, the document-wide scan must not add
+    anchors from outside the rows."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+    page_mock.content = AsyncMock(
+        return_value="""
+        <html><body>
+          <div class="eventRow">
+            <a href="/football/england/premier-league/in-row-match-abcd1234">in row</a>
+          </div>
+          <a href="/football/england/premier-league/outside-row-match-efgh5678">outside any row</a>
+        </body></html>
+        """
+    )
+
+    result = await scraper.extract_match_links(page=page_mock)
+
+    assert result == [f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/in-row-match-abcd1234"]
+
+
 # -- skip_started filter (GitHub issue #58) ---------------------------------
 
 # Minimal listing HTML mirroring the OddsPortal DOM verified live 2026-05-20
@@ -230,20 +392,20 @@ _LISTING_HTML = """
 <div class="eventRow row-a">
   <div data-testid="time-item"><p>21:00</p></div>
   <div data-testid="game-status-box"></div>
-  <a href="/football/england/premier-league/upcoming-match/aaaa1111">link</a>
+  <a href="/football/england/premier-league/upcoming-match-aaaa1111">link</a>
 </div>
 <div class="eventRow row-b">
   <div data-testid="time-item"><p>18:00</p></div>
   <div data-testid="game-status-box">FinishedFIN</div>
-  <a href="/football/england/premier-league/finished-match/bbbb2222">link</a>
+  <a href="/football/england/premier-league/finished-match-bbbb2222">link</a>
 </div>
 <div class="eventRow row-c">
-  <a href="/football/england/premier-league/no-status-box/cccc3333">link</a>
+  <a href="/football/england/premier-league/no-status-box-cccc3333">link</a>
 </div>
 <div class="eventRow row-d">
   <div data-testid="time-item"><p class="text-red-dark">1S</p></div>
   <div data-testid="game-status-box"></div>
-  <a href="/volleyball/world/friendly/live-match/dddd4444">link</a>
+  <a href="/volleyball/world/friendly/live-match-dddd4444">link</a>
 </div>
 </body></html>
 """
@@ -260,10 +422,10 @@ async def test_extract_match_links_skips_started_rows_when_requested(setup_base_
 
     result = await scraper.extract_match_links(page=page_mock, skip_started=True)
 
-    assert any("upcoming-match/aaaa1111" in url for url in result)
-    assert any("no-status-box/cccc3333" in url for url in result)
-    assert not any("finished-match/bbbb2222" in url for url in result)
-    assert not any("live-match/dddd4444" in url for url in result)
+    assert any("upcoming-match-aaaa1111" in url for url in result)
+    assert any("no-status-box-cccc3333" in url for url in result)
+    assert not any("finished-match-bbbb2222" in url for url in result)
+    assert not any("live-match-dddd4444" in url for url in result)
     assert len(result) == 2
 
 
@@ -279,8 +441,8 @@ async def test_extract_match_links_default_keeps_started_rows(setup_base_scraper
     result = await scraper.extract_match_links(page=page_mock)
 
     assert len(result) == 4
-    assert any("finished-match/bbbb2222" in url for url in result)
-    assert any("live-match/dddd4444" in url for url in result)
+    assert any("finished-match-bbbb2222" in url for url in result)
+    assert any("live-match-dddd4444" in url for url in result)
 
 
 class TestRowHasStarted:
@@ -407,21 +569,21 @@ def _make_league_page_html() -> str:
     <html><body>
       <div class="eventRow">
         <div data-testid="date-header">Today, 14 Apr</div>
-        <a href="/football/england/premier-league/match-one/aaaaaaa1">Match 1</a>
+        <a href="/football/england/premier-league/match-one-aaaaaaa1">Match 1</a>
       </div>
       <div class="eventRow">
-        <a href="/football/england/premier-league/match-two/aaaaaaa2">Match 2</a>
+        <a href="/football/england/premier-league/match-two-aaaaaaa2">Match 2</a>
       </div>
       <div class="eventRow">
         <div data-testid="date-header">18 Apr 2026</div>
-        <a href="/football/england/premier-league/match-three/aaaaaaa3">Match 3</a>
+        <a href="/football/england/premier-league/match-three-aaaaaaa3">Match 3</a>
       </div>
       <div class="eventRow">
-        <a href="/football/england/premier-league/match-four/aaaaaaa4">Match 4</a>
+        <a href="/football/england/premier-league/match-four-aaaaaaa4">Match 4</a>
       </div>
       <div class="eventRow">
         <div data-testid="date-header">19 Apr 2026</div>
-        <a href="/football/england/premier-league/match-five/aaaaaaa5">Match 5</a>
+        <a href="/football/england/premier-league/match-five-aaaaaaa5">Match 5</a>
       </div>
     </body></html>
     """
@@ -440,8 +602,8 @@ async def test_extract_match_links_date_filter_matches_one_group(setup_base_scra
     # Match 3 and Match 4 both inherit the "18 Apr 2026" header (Match 4 has no
     # header of its own so it inherits from the previous one).
     assert result == [
-        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-three/aaaaaaa3",
-        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-four/aaaaaaa4",
+        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-three-aaaaaaa3",
+        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-four-aaaaaaa4",
     ]
 
 
@@ -480,11 +642,11 @@ async def test_extract_match_links_unparseable_header_fails_safe(setup_base_scra
         <html><body>
           <div class="eventRow">
             <div data-testid="date-header">Some gibberish</div>
-            <a href="/football/england/premier-league/match-x/xxxxxxx1">Match X</a>
+            <a href="/football/england/premier-league/match-x-xxxxxxx1">Match X</a>
           </div>
           <div class="eventRow">
             <div data-testid="date-header">18 Apr 2026</div>
-            <a href="/football/england/premier-league/match-y/yyyyyyy1">Match Y</a>
+            <a href="/football/england/premier-league/match-y-yyyyyyy1">Match Y</a>
           </div>
         </body></html>
         """
@@ -494,8 +656,8 @@ async def test_extract_match_links_unparseable_header_fails_safe(setup_base_scra
 
     # Match X survives because its header is unparseable (fail-safe).
     # Match Y matches the filter explicitly.
-    assert f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-x/xxxxxxx1" in result
-    assert f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-y/yyyyyyy1" in result
+    assert f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-x-xxxxxxx1" in result
+    assert f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-y-yyyyyyy1" in result
 
 
 @pytest.mark.asyncio
@@ -543,11 +705,11 @@ async def test_extract_match_links_deduplicates_preserving_order(setup_base_scra
         return_value="""
         <html><body>
           <div class="eventRow">
-            <a href="/football/england/premier-league/match-one/aaaaaaa1">L1</a>
-            <a href="/football/england/premier-league/match-one/aaaaaaa1">L1 dup</a>
+            <a href="/football/england/premier-league/match-one-aaaaaaa1">L1</a>
+            <a href="/football/england/premier-league/match-one-aaaaaaa1">L1 dup</a>
           </div>
           <div class="eventRow">
-            <a href="/football/england/premier-league/match-two/aaaaaaa2">L2</a>
+            <a href="/football/england/premier-league/match-two-aaaaaaa2">L2</a>
           </div>
         </body></html>
         """
@@ -555,8 +717,8 @@ async def test_extract_match_links_deduplicates_preserving_order(setup_base_scra
 
     result = await scraper.extract_match_links(page=page_mock)
     assert result == [
-        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-one/aaaaaaa1",
-        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-two/aaaaaaa2",
+        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-one-aaaaaaa1",
+        f"{ODDSPORTAL_BASE_URL}/football/england/premier-league/match-two-aaaaaaa2",
     ]
 
 
@@ -575,7 +737,7 @@ async def test_extract_match_links_uses_playwright_manager_timezone(setup_base_s
         <html><body>
           <div class="eventRow">
             <div data-testid="date-header">Today, 14 Apr</div>
-            <a href="/football/england/premier-league/tokyo-match/tttttttt">Tokyo match</a>
+            <a href="/football/england/premier-league/tokyo-match-ttttttt1">Tokyo match</a>
           </div>
         </body></html>
         """
@@ -677,10 +839,10 @@ async def test_extract_match_links_offscreen_skipped_before_date_filter(setup_ba
         <html><body>
           <div class="eventRow">
             <div data-testid="date-header">17 May 2026</div>
-            <a href="/football/h2h/real-aaa/match-bbb/#x1">real</a>
+            <a href="/football/h2h/real-aaa-riaqqurF/match-bbb-dOlaIG4l/#x1">real</a>
           </div>
           <div class="eventRow" style="position:absolute;left:-9999px;">
-            <a href="/football/h2h/phantom-ccc/match-ddd/#x2">phantom</a>
+            <a href="/football/h2h/phantom-ccc-0j2eUlMC/match-ddd-EXCPojim/#x2">phantom</a>
           </div>
         </body></html>
         """
@@ -688,7 +850,7 @@ async def test_extract_match_links_offscreen_skipped_before_date_filter(setup_ba
 
     result = await scraper.extract_match_links(page=page_mock, date_filter=date(2026, 5, 17))
 
-    assert result == [f"{ODDSPORTAL_BASE_URL}/football/h2h/real-aaa/match-bbb/#x1"]
+    assert result == [f"{ODDSPORTAL_BASE_URL}/football/h2h/real-aaa-riaqqurF/match-bbb-dOlaIG4l/#x1"]
 
 
 @pytest.mark.asyncio
@@ -703,11 +865,11 @@ async def test_extract_match_links_offscreen_row_does_not_carry_date_header(setu
         <html><body>
           <div class="eventRow" style="display:none;">
             <div data-testid="date-header">17 May 2026</div>
-            <a href="/football/h2h/phantom-ccc/match-ddd/#x2">phantom</a>
+            <a href="/football/h2h/phantom-ccc-0j2eUlMC/match-ddd-EXCPojim/#x2">phantom</a>
           </div>
           <div class="eventRow">
             <div data-testid="date-header">17 May 2026</div>
-            <a href="/football/h2h/real-aaa/match-bbb/#x1">real</a>
+            <a href="/football/h2h/real-aaa-riaqqurF/match-bbb-dOlaIG4l/#x1">real</a>
           </div>
         </body></html>
         """
@@ -715,7 +877,7 @@ async def test_extract_match_links_offscreen_row_does_not_carry_date_header(setu
 
     result = await scraper.extract_match_links(page=page_mock, date_filter=date(2026, 5, 17))
 
-    assert result == [f"{ODDSPORTAL_BASE_URL}/football/h2h/real-aaa/match-bbb/#x1"]
+    assert result == [f"{ODDSPORTAL_BASE_URL}/football/h2h/real-aaa-riaqqurF/match-bbb-dOlaIG4l/#x1"]
 
 
 @pytest.mark.asyncio
@@ -833,8 +995,13 @@ async def test_scrape_match_data(setup_base_scraper_mocks):
 
 
 @pytest.mark.asyncio
-async def test_scrape_match_data_no_details(setup_base_scraper_mocks):
-    """Test scraping match data when no match details are found."""
+async def test_scrape_match_data_no_details_raises_retryable_header_error(setup_base_scraper_mocks):
+    """When no match details are found, _scrape_match_data raises a
+    classifiable, retryable error instead of silently returning None — that
+    silent None starved the per-match retry loop (plans/006 defect 5:
+    'attempts: 1' on every failure)."""
+    from oddsharvester.core.retry import classify_error
+
     mocks = setup_base_scraper_mocks
     scraper = mocks["scraper"]
     page_mock = mocks["page_mock"]
@@ -845,18 +1012,172 @@ async def test_scrape_match_data_no_details(setup_base_scraper_mocks):
     page_mock.wait_for_timeout = AsyncMock()
     page_mock.wait_for_selector = AsyncMock()
 
-    # Call the method under test
+    with pytest.raises(ScraperError) as exc_info:
+        await scraper._scrape_match_data(
+            page=page_mock,
+            sport="football",
+            match_link="https://oddsportal.com/football/england/arsenal-chelsea-12345678",
+            markets=["1x2"],
+        )
+
+    # The reason is diagnosable (classified header_not_found) and retryable
+    assert classify_error(str(exc_info.value)) == ErrorType.HEADER_NOT_FOUND
+    assert is_retryable_error(str(exc_info.value))
+    # Verify market_extractor.scrape_markets was not called
+    mocks["market_extractor_mock"].scrape_markets.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_scrape_match_data_odds_table_timeout_raises_market_extraction_error(setup_base_scraper_mocks):
+    """When markets are requested but the odds table never renders, the
+    failure is raised with a measurable reason instead of silently parsing an
+    empty page (plans/006 P4)."""
+    from oddsharvester.core.retry import classify_error
+
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+
+    scraper._extract_match_details_event_header = AsyncMock(return_value={"home_team": "A", "away_team": "B"})
+    page_mock.wait_for_timeout = AsyncMock()
+    # The only wait_for_selector call left in this path is the odds-table wait
+    page_mock.wait_for_selector = AsyncMock(side_effect=TimeoutError("Timeout 10000ms exceeded"))
+
+    with pytest.raises(MarketExtractionError) as exc_info:
+        await scraper._scrape_match_data(
+            page=page_mock,
+            sport="football",
+            match_link="https://oddsportal.com/football/england/arsenal-chelsea-12345678",
+            markets=["1x2"],
+        )
+
+    assert "Odds table not rendered" in str(exc_info.value)
+    assert classify_error(str(exc_info.value)) == ErrorType.MARKET_EXTRACTION
+    assert is_retryable_error(str(exc_info.value))
+    mocks["market_extractor_mock"].scrape_markets.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_scrape_match_data_without_markets_skips_odds_table_wait(setup_base_scraper_mocks):
+    """Without requested markets there is nothing to parse, so no odds-table
+    wait is performed (a match-details-only scrape must not pay the timeout
+    on odds-less pages)."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+
+    scraper._extract_match_details_event_header = AsyncMock(return_value={"home_team": "A", "away_team": "B"})
+    scraper._wait_for_odds_table = AsyncMock()
+    page_mock.wait_for_timeout = AsyncMock()
+
     result = await scraper._scrape_match_data(
         page=page_mock,
         sport="football",
-        match_link="https://oddsportal.com/football/england/arsenal-chelsea/123456",
-        markets=["1x2"],
+        match_link="https://oddsportal.com/football/england/arsenal-chelsea-12345678",
+        markets=None,
     )
 
-    # Verify result is None when no match details are found
-    assert result is None
-    # Verify market_extractor.scrape_markets was not called
-    mocks["market_extractor_mock"].scrape_markets.assert_not_called()
+    assert result == {"home_team": "A", "away_team": "B"}
+    scraper._wait_for_odds_table.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@patch("oddsharvester.core.retry.asyncio.sleep", new_callable=AsyncMock)
+async def test_extract_match_odds_retries_render_race_failures(mock_sleep, setup_base_scraper_mocks):
+    """A retryable per-match failure must actually be retried (attempts > 1)
+    and the FailedUrl must carry the classified reason."""
+    from oddsharvester.utils.constants import MATCH_RETRY_MAX_ATTEMPTS
+
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    link = "https://oddsportal.com/football/england/arsenal-chelsea-12345678"
+
+    scraper._scrape_match_data = AsyncMock(
+        side_effect=ScraperError("react-event-header missing or unparseable — no match details extracted", url=link)
+    )
+
+    result = await scraper.extract_match_odds(sport="football", match_links=[link], markets=["1x2"])
+
+    assert result.stats.failed == 1
+    failed = result.failed[0]
+    assert failed.attempts == MATCH_RETRY_MAX_ATTEMPTS
+    assert failed.error_type == ErrorType.HEADER_NOT_FOUND
+    assert failed.is_retryable
+    assert scraper._scrape_match_data.await_count == MATCH_RETRY_MAX_ATTEMPTS
+
+
+@pytest.mark.asyncio
+@patch("oddsharvester.core.retry.asyncio.sleep", new_callable=AsyncMock)
+async def test_extract_match_odds_succeeds_on_second_attempt(mock_sleep, setup_base_scraper_mocks):
+    """A transient render race that clears on re-navigation produces a
+    success, not a FailedUrl."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    link = "https://oddsportal.com/football/england/arsenal-chelsea-12345678"
+
+    scraper._scrape_match_data = AsyncMock(
+        side_effect=[
+            MarketExtractionError("Odds table not rendered before market extraction (waited 10000ms)", url=link),
+            {"match": "data"},
+        ]
+    )
+
+    result = await scraper.extract_match_odds(sport="football", match_links=[link], markets=["1x2"])
+
+    assert result.stats.successful == 1
+    assert result.stats.failed == 0
+    assert scraper._scrape_match_data.await_count == 2
+
+
+@pytest.mark.asyncio
+@patch("oddsharvester.core.retry.asyncio.sleep", new_callable=AsyncMock)
+async def test_extract_match_odds_logs_failure_reason_breakdown(mock_sleep, setup_base_scraper_mocks, caplog):
+    """The final summary aggregates failure reasons so flakiness is
+    measurable, not vibes."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    link = "https://oddsportal.com/football/england/arsenal-chelsea-12345678"
+
+    scraper._scrape_match_data = AsyncMock(
+        side_effect=ScraperError("react-event-header missing or unparseable — no match details extracted", url=link)
+    )
+
+    with caplog.at_level("WARNING"):
+        await scraper.extract_match_odds(sport="football", match_links=[link], markets=["1x2"])
+
+    breakdown_logs = [r.message for r in caplog.records if "Failure reasons" in r.message]
+    assert breakdown_logs, "Expected a failure-reason breakdown in the summary"
+    assert "header_not_found=1" in breakdown_logs[0]
+
+
+# -- wait_for_match_content (plans/006 P1) ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_wait_for_match_content_returns_true_when_content_appears(setup_base_scraper_mocks):
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+    page_mock.wait_for_function = AsyncMock()
+
+    assert await scraper.wait_for_match_content(page=page_mock) is True
+    page_mock.wait_for_function.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_match_content_returns_false_on_timeout(setup_base_scraper_mocks, caplog):
+    """Fail-open: a timeout logs a warning and lets extraction report 0 links
+    if the page is truly empty."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    page_mock = mocks["page_mock"]
+    page_mock.wait_for_function = AsyncMock(side_effect=TimeoutError("timeout"))
+
+    with caplog.at_level("WARNING"):
+        result = await scraper.wait_for_match_content(page=page_mock)
+
+    assert result is False
+    assert any("rendered within" in r.message for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -1537,7 +1858,7 @@ async def test_extract_match_details_h2h_fragment_mismatch_dom_resolved_no_resyn
 
 # -- base_url storage and match-link join -------------------------------------
 
-_SERIE_A_HREF = "/football/italy/serie-a/match-xyz/"
+_SERIE_A_HREF = "/football/italy/serie-a/match-xyz-aBcD1234/"
 _SERIE_A_HTML = f"""
 <html><body>
   <div class="eventRow">
@@ -1637,11 +1958,13 @@ class TestOddsPortalScraperUrlWiring:
         class _StopError(Exception):
             pass
 
-        def fake_get_historic(*, sport, league, season=None, base_url=None):
+        def fake_get_historic_candidates(*, sport, league, season=None, base_url=None):
             captured["base_url"] = base_url
             raise _StopError
 
-        monkeypatch.setattr(ops.URLBuilder, "get_historic_matches_url", staticmethod(fake_get_historic))
+        monkeypatch.setattr(
+            ops.URLBuilder, "get_historic_matches_url_candidates", staticmethod(fake_get_historic_candidates)
+        )
 
         with pytest.raises(_StopError):
             await scraper.scrape_historic(
@@ -1681,11 +2004,13 @@ class TestOddsPortalScraperUrlWiring:
         class _StopError(Exception):
             pass
 
-        def fake_get_historic(*, sport, league, season=None, base_url=None):
+        def fake_get_historic_candidates(*, sport, league, season=None, base_url=None):
             captured["base_url"] = base_url
             raise _StopError
 
-        monkeypatch.setattr(ops.URLBuilder, "get_historic_matches_url", staticmethod(fake_get_historic))
+        monkeypatch.setattr(
+            ops.URLBuilder, "get_historic_matches_url_candidates", staticmethod(fake_get_historic_candidates)
+        )
 
         with pytest.raises(_StopError):
             await scraper.scrape_historic(

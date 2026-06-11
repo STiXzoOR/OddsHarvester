@@ -2,10 +2,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 import random
+from urllib.parse import urlsplit
 
 from playwright.async_api import Page
 
 from oddsharvester.core.base_scraper import BaseScraper
+from oddsharvester.core.odds_portal_selectors import OddsPortalSelectors
 from oddsharvester.core.scrape_result import ScrapeResult
 from oddsharvester.core.url_builder import URLBuilder
 from oddsharvester.utils.bookies_filter_enum import BookiesFilter
@@ -13,11 +15,17 @@ from oddsharvester.utils.constants import (
     DEFAULT_REQUEST_DELAY_S,
     GOTO_TIMEOUT_LONG_MS,
     GOTO_TIMEOUT_MS,
+    MAX_CONSECUTIVE_PAGE_FAILURES,
     MAX_PAGINATION_PAGES,
     ODDSPORTAL_BASE_URL,
     PAGE_COLLECTION_DELAY_MAX_MS,
     PAGE_COLLECTION_DELAY_MIN_MS,
 )
+
+
+def _url_path_key(url: str) -> str:
+    """Normalized path of a URL for redirect comparison (trailing-slash safe)."""
+    return urlsplit(url).path.rstrip("/")
 
 
 @dataclass
@@ -98,25 +106,21 @@ class OddsPortalScraper(BaseScraper):
         if not current_page:
             raise RuntimeError("Playwright has not been initialized. Call `start_playwright()` first.")
 
-        base_url = URLBuilder.get_historic_matches_url(
+        url_candidates = URLBuilder.get_historic_matches_url_candidates(
             sport=sport, league=league, season=season, base_url=self.base_url
         )
         self.logger.info(f"Starting historic scraping for {sport} - {league} - {season}")
-        self.logger.info(f"Base URL: {base_url}")
+        self.logger.info(f"Candidate base URLs: {url_candidates}")
         self.logger.info(f"Max pages parameter: {max_pages}")
 
-        # Navigate to the base URL
-        self.logger.info("Navigating to base URL...")
-        await current_page.goto(base_url)
+        # Probe the candidates and navigate to the first one OddsPortal serves
+        self.logger.info("Step 1: Resolving the results URL...")
+        base_url = await self._resolve_historic_results_url(page=current_page, candidates=url_candidates)
         await self._prepare_page_for_scraping(page=current_page)
 
-        # Analyze pagination and determine pages to scrape
-        self.logger.info("Step 1: Analyzing pagination information...")
-        pages_to_scrape = await self._get_pagination_info(page=current_page, max_pages=max_pages)
-
-        # Collect match links from all pages
+        # Collect match links page-by-page until a page adds nothing new
         self.logger.info("Step 2: Collecting match links from all pages...")
-        link_result = await self._collect_match_links(base_url=base_url, pages_to_scrape=pages_to_scrape)
+        link_result = await self._collect_match_links(base_url=base_url, max_pages=max_pages)
 
         if link_result.failed_pages:
             self.logger.warning(f"Failed to collect links from pages: {link_result.failed_pages}")
@@ -179,6 +183,9 @@ class OddsPortalScraper(BaseScraper):
         await current_page.goto(url, timeout=GOTO_TIMEOUT_MS, wait_until="domcontentloaded")
         await self._prepare_page_for_scraping(page=current_page)
 
+        # Explicitly wait for the SPA to render rows before scrolling/extracting
+        await self.wait_for_match_content(page=current_page)
+
         # Scroll to load all matches due to lazy loading
         self.logger.info("Scrolling page to load all upcoming matches...")
         await self.scroller.scroll_until_loaded(
@@ -186,7 +193,7 @@ class OddsPortalScraper(BaseScraper):
             timeout=30,
             scroll_pause_time=2,
             max_scroll_attempts=3,
-            content_check_selector="div[class*='eventRow']",
+            content_check_selector=OddsPortalSelectors.EVENT_ROW_CSS,
         )
 
         # League page shows all upcoming dates; when a specific date is requested,
@@ -276,156 +283,155 @@ class OddsPortalScraper(BaseScraper):
         await self.set_odds_format(page=page)
         await self.cookie_dismisser.dismiss(page=page)
 
-    async def _get_pagination_info(self, page: Page, max_pages: int | None) -> list[int]:
+    async def _resolve_historic_results_url(self, page: Page, candidates: list[str]) -> str:
         """
-        Extracts pagination details from the page.
+        Probe candidate results URLs in order; return the first one OddsPortal serves.
+
+        OddsPortal answers a missing season archive with a 404 or a redirect
+        to the bare league URL, so trust the *response* — not the calendar —
+        to decide between the suffixed archive URL and the bare URL (see
+        URLBuilder.get_historic_matches_url_candidates). The page is left on
+        the resolved URL.
 
         Args:
-            page: Playwright page instance.
-            max_pages (Optional[int]): Maximum pages to scrape.
+            page: Playwright page instance used for probing.
+            candidates (List[str]): Candidate URLs, most specific first.
 
         Returns:
-            List[int]: List of pages to scrape.
+            str: The first candidate that responds without a 404 or redirect.
+
+        Raises:
+            ValueError: When no candidate is served (wrong league slug or a
+                season OddsPortal never archived).
         """
-        self.logger.info("Analyzing pagination information...")
+        last_failure: str | None = None
 
-        # Find all pagination links
-        pagination_links = await page.query_selector_all("a.pagination-link:not([rel='next'])")
-        self.logger.info(f"Found {len(pagination_links)} pagination links")
+        for candidate in candidates:
+            self.logger.info(f"Probing results URL: {candidate}")
+            response = await page.goto(candidate, timeout=GOTO_TIMEOUT_MS, wait_until="domcontentloaded")
 
-        # Extract page numbers
-        total_pages = []
-        for link in pagination_links:
-            try:
-                text = await link.inner_text()
-                if text.isdigit():
-                    page_num = int(text)
-                    total_pages.append(page_num)
-                    self.logger.debug(f"Found pagination link: {page_num}")
-            except Exception as e:
-                self.logger.warning(f"Error processing pagination link: {e}")
+            status = response.status if response else None
+            final_url = response.url if response else None
 
-        if not total_pages:
-            self.logger.info("No pagination found; scraping only the current page.")
-            return [1]
+            if status is not None and status >= 400:
+                last_failure = f"HTTP {status} for {candidate}"
+                self.logger.warning(f"Results URL probe failed: {last_failure}")
+                continue
 
-        # Sort and log all available pages
-        total_pages = sorted(total_pages)
-        self.logger.info(f"Raw pagination pages found: {total_pages}")
+            if final_url and _url_path_key(final_url) != _url_path_key(candidate):
+                last_failure = f"{candidate} redirected to {final_url}"
+                self.logger.warning(f"Results URL probe failed: {last_failure}")
+                continue
 
-        # Check for gaps in pagination (e.g., [1,2,3,4,5,6,7,8,9,10,27] -> missing 11-26)
-        pages_to_scrape = self._fill_pagination_gaps(total_pages)
+            self.logger.info(f"Resolved results URL: {candidate}")
+            return candidate
 
-        # Apply page limit: explicit --max-pages overrides the default safety cap
-        effective_limit = max_pages if max_pages else MAX_PAGINATION_PAGES
-        if len(pages_to_scrape) > effective_limit:
-            self.logger.warning(
-                f"Pagination has {len(pages_to_scrape)} pages, limiting to {effective_limit} "
-                f"({'--max-pages' if max_pages else 'safety cap'})."
-            )
-            pages_to_scrape = pages_to_scrape[:effective_limit]
-        else:
-            self.logger.info(f"Will scrape all {len(pages_to_scrape)} pages (limit: {effective_limit})")
+        raise ValueError(f"No results URL is served by OddsPortal (tried {candidates}; last failure: {last_failure})")
 
-        self.logger.info(f"Final pages to scrape: {pages_to_scrape}")
-        return pages_to_scrape
-
-    def _fill_pagination_gaps(self, raw_pages: list[int]) -> list[int]:
+    async def _collect_match_links(self, base_url: str, max_pages: int | None) -> LinkCollectionResult:
         """
-        Sort, deduplicate, and fill gaps in discovered pagination pages.
+        Collects match links by walking ``#/page/N`` fragments sequentially.
 
-        OddsPortal renders pagination with an ellipsis for large page ranges
-        (e.g. ``[1,2,3,...,28]``), so the HTML only contains the endpoints.
-        This method fills the gap so all intermediate pages are scraped.
+        The pagination widget is rendered client-side and is flaky ("Found 0
+        pagination links" on pages that paginate), so its DOM is not trusted
+        at all: pages are visited in order until a page contributes 0 new
+        links. ``max_pages`` (or the MAX_PAGINATION_PAGES safety cap) bounds
+        the walk; repeated consecutive failures stop it early.
 
         Args:
-            raw_pages (List[int]): Raw page numbers found in pagination.
-
-        Returns:
-            List[int]: Contiguous list of pages from 1..max.
-        """
-        if len(raw_pages) <= 1:
-            return raw_pages
-
-        max_page = max(raw_pages)
-        all_pages = list(range(1, max_page + 1))
-        self.logger.info(
-            f"Pagination HTML showed {sorted(set(raw_pages))}, "
-            f"filling to contiguous range 1..{max_page} ({len(all_pages)} pages)"
-        )
-
-        return all_pages
-
-    async def _collect_match_links(self, base_url: str, pages_to_scrape: list[int]) -> LinkCollectionResult:
-        """
-        Collects match links from multiple pages.
-
-        Args:
-            base_url (str): The base URL of the historic matches.
-            pages_to_scrape (List[int]): Pages to scrape.
+            base_url (str): The resolved URL of the historic results page.
+            max_pages (Optional[int]): Hard cap on pages to visit.
 
         Returns:
             LinkCollectionResult: Contains links found and tracking of successful/failed pages.
         """
-        self.logger.info(f"Starting collection of match links from {len(pages_to_scrape)} pages")
-        self.logger.info(f"Pages to process: {pages_to_scrape}")
+        hard_cap = max_pages if max_pages else MAX_PAGINATION_PAGES
+        self.logger.info(f"Collecting match links page-by-page (hard cap: {hard_cap} pages)")
 
         result = LinkCollectionResult()
-        all_links = []
+        seen: set[str] = set()
+        consecutive_failures = 0
 
-        for i, page_number in enumerate(pages_to_scrape, 1):
-            self.logger.info(f"Processing page {i}/{len(pages_to_scrape)}: {page_number}")
-            tab = None
+        for page_number in range(1, hard_cap + 1):
+            self.logger.info(f"Processing page {page_number} (cap: {hard_cap})")
 
             try:
-                tab = await self.playwright_manager.context.new_page()
-                self.logger.debug(f"Created new tab for page {page_number}")
-
-                page_url = f"{base_url}#/page/{page_number}"
-                self.logger.info(f"Navigating to: {page_url}")
-                await tab.goto(page_url, timeout=GOTO_TIMEOUT_MS, wait_until="domcontentloaded")
-                delay = random.randint(PAGE_COLLECTION_DELAY_MIN_MS, PAGE_COLLECTION_DELAY_MAX_MS)  # noqa: S311
-                self.logger.debug(f"Waiting {delay}ms before processing...")
-                await tab.wait_for_timeout(delay)
-
-                self.logger.info(f"Scrolling page {page_number} to load all matches...")
-                scroll_success = await self.scroller.scroll_until_loaded(
-                    page=tab,
-                    timeout=30,
-                    scroll_pause_time=2,
-                    max_scroll_attempts=3,
-                    content_check_selector="div[class*='eventRow']",
-                )
-
-                if scroll_success:
-                    self.logger.debug(f"Successfully scrolled page {page_number}")
-                else:
-                    self.logger.warning(f"Scrolling may not have completed for page {page_number}")
-
-                self.logger.info(f"Extracting match links from page {page_number}...")
-                links = await self.extract_match_links(page=tab)
-                all_links.extend(links)
-                result.successful_pages += 1
-                self.logger.info(f"Extracted {len(links)} links from page {page_number}")
-
+                links = await self._collect_links_from_page(base_url=base_url, page_number=page_number)
             except Exception as e:
                 result.failed_pages.append(page_number)
+                consecutive_failures += 1
                 self.logger.error(f"Error processing page {page_number}: {e}")
+                if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                    self.logger.warning(
+                        f"{consecutive_failures} consecutive page failures — stopping at page {page_number}."
+                    )
+                    break
+                continue
 
-            finally:
-                if tab:
-                    await tab.close()
-                    self.logger.debug(f"Closed tab for page {page_number}")
+            consecutive_failures = 0
+            new_links = [link for link in links if link not in seen]
+            seen.update(new_links)
+            result.links.extend(new_links)
+            result.successful_pages += 1
+            self.logger.info(
+                f"Page {page_number}: {len(links)} links, {len(new_links)} new (running total: {len(result.links)})"
+            )
 
-        result.links = list(set(all_links))
+            if not new_links:
+                self.logger.info(f"Page {page_number} added 0 new links — last results page reached.")
+                break
+        else:
+            self.logger.warning(f"Stopped at the hard cap of {hard_cap} pages; later pages (if any) were not visited.")
+
         self.logger.info("Collection Summary:")
-        self.logger.info(f"   - Total pages processed: {len(pages_to_scrape)}")
         self.logger.info(f"   - Successful pages: {result.successful_pages}")
         self.logger.info(f"   - Failed pages: {len(result.failed_pages)}")
-        self.logger.info(f"   - Total links found: {len(all_links)}")
         self.logger.info(f"   - Unique links: {len(result.links)}")
 
         if result.failed_pages:
             self.logger.warning(f"Failed to collect links from pages: {result.failed_pages}")
 
         return result
+
+    async def _collect_links_from_page(self, base_url: str, page_number: int) -> list[str]:
+        """
+        Open one results page in a fresh tab and extract its match links.
+
+        Navigates to ``{base_url}#/page/N``, waits explicitly for the SPA to
+        render listing content (event rows or match-shaped anchors), scrolls
+        until the row count stabilizes, then extracts links. The tab is always
+        closed. Exceptions propagate to the caller for failure accounting.
+        """
+        tab = await self.playwright_manager.context.new_page()
+        try:
+            page_url = f"{base_url}#/page/{page_number}"
+            self.logger.info(f"Navigating to: {page_url}")
+            await tab.goto(page_url, timeout=GOTO_TIMEOUT_MS, wait_until="domcontentloaded")
+            delay = random.randint(PAGE_COLLECTION_DELAY_MIN_MS, PAGE_COLLECTION_DELAY_MAX_MS)  # noqa: S311
+            self.logger.debug(f"Waiting {delay}ms before processing...")
+            await tab.wait_for_timeout(delay)
+
+            # Explicit wait: rows render well after domcontentloaded; the timed
+            # delay alone raced the render (0 links one run, 50 the next).
+            await self.wait_for_match_content(page=tab)
+
+            self.logger.info(f"Scrolling page {page_number} to load all matches...")
+            scroll_success = await self.scroller.scroll_until_loaded(
+                page=tab,
+                timeout=30,
+                scroll_pause_time=2,
+                max_scroll_attempts=3,
+                content_check_selector=OddsPortalSelectors.EVENT_ROW_CSS,
+            )
+
+            if scroll_success:
+                self.logger.debug(f"Successfully scrolled page {page_number}")
+            else:
+                self.logger.warning(f"Scrolling may not have completed for page {page_number}")
+
+            self.logger.info(f"Extracting match links from page {page_number}...")
+            return await self.extract_match_links(page=tab)
+
+        finally:
+            await tab.close()
+            self.logger.debug(f"Closed tab for page {page_number}")

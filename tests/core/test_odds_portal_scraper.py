@@ -107,13 +107,15 @@ async def test_scrape_historic(url_builder_mock, setup_scraper_mocks):
     scraper = mocks["scraper"]
     page_mock = mocks["page_mock"]
 
-    # Mock the URLBuilder
-    url_builder_mock.get_historic_matches_url.return_value = (
-        "https://oddsportal.com/football/england/premier-league-2023"
-    )
+    # Mock the URLBuilder candidates (suffixed archive first, bare fallback)
+    candidates = [
+        "https://oddsportal.com/football/england/premier-league-2023/results/",
+        "https://oddsportal.com/football/england/premier-league/results/",
+    ]
+    url_builder_mock.get_historic_matches_url_candidates.return_value = candidates
 
-    # Mock the _get_pagination_info and _collect_match_links methods
-    scraper._get_pagination_info = AsyncMock(return_value=[1, 2])
+    # Mock the probe and _collect_match_links methods
+    scraper._resolve_historic_results_url = AsyncMock(return_value=candidates[0])
     link_result = LinkCollectionResult(
         links=["https://oddsportal.com/match1", "https://oddsportal.com/match2"],
         successful_pages=2,
@@ -143,15 +145,12 @@ async def test_scrape_historic(url_builder_mock, setup_scraper_mocks):
     )
 
     # Verify the interactions
-    url_builder_mock.get_historic_matches_url.assert_called_once_with(
+    url_builder_mock.get_historic_matches_url_candidates.assert_called_once_with(
         sport="football", league="premier-league", season="2023", base_url=None
     )
-    page_mock.goto.assert_called_once()
+    scraper._resolve_historic_results_url.assert_called_once_with(page=page_mock, candidates=candidates)
     scraper._prepare_page_for_scraping.assert_called_once_with(page=page_mock)
-    scraper._get_pagination_info.assert_called_once_with(page=page_mock, max_pages=2)
-    scraper._collect_match_links.assert_called_once_with(
-        base_url="https://oddsportal.com/football/england/premier-league-2023", pages_to_scrape=[1, 2]
-    )
+    scraper._collect_match_links.assert_called_once_with(base_url=candidates[0], max_pages=2)
     scraper.extract_match_odds.assert_called_once_with(
         sport="football",
         match_links=["https://oddsportal.com/match1", "https://oddsportal.com/match2"],
@@ -312,9 +311,10 @@ async def test_scrape_historic_forwards_concurrent_scraping_task(url_builder_moc
     mocks = setup_scraper_mocks
     scraper = mocks["scraper"]
 
-    url_builder_mock.get_historic_matches_url.return_value = "https://oddsportal.com/football/england/premier-league"
+    url = "https://oddsportal.com/football/england/premier-league-2024/results/"
+    url_builder_mock.get_historic_matches_url_candidates.return_value = [url]
+    scraper._resolve_historic_results_url = AsyncMock(return_value=url)
     scraper._prepare_page_for_scraping = AsyncMock()
-    scraper._get_pagination_info = AsyncMock(return_value=[1])
     scraper._collect_match_links = AsyncMock(
         return_value=LinkCollectionResult(links=["https://oddsportal.com/m1"], successful_pages=1, failed_pages=[])
     )
@@ -343,175 +343,245 @@ async def test_prepare_page_for_scraping(setup_scraper_mocks):
     mocks["cookie_dismisser_mock"].dismiss.assert_called_once_with(page=page_mock)
 
 
-@pytest.mark.asyncio
-async def test_get_pagination_info(setup_scraper_mocks):
-    """Test extracting pagination information."""
-    mocks = setup_scraper_mocks
-    scraper = mocks["scraper"]
-    page_mock = mocks["page_mock"]
-
-    # Mock the pagination links
-    pagination_link1 = AsyncMock()
-    pagination_link1.inner_text = AsyncMock(return_value="1")
-
-    pagination_link2 = AsyncMock()
-    pagination_link2.inner_text = AsyncMock(return_value="2")
-
-    pagination_link3 = AsyncMock()
-    pagination_link3.inner_text = AsyncMock(return_value="Next")
-
-    page_mock.query_selector_all.return_value = [pagination_link1, pagination_link2, pagination_link3]
-
-    # Test with no max_pages
-    result = await scraper._get_pagination_info(page=page_mock, max_pages=None)
-    page_mock.query_selector_all.assert_called_with("a.pagination-link:not([rel='next'])")
-    assert result == [1, 2]
-
-    # Test with max_pages=1
-    result = await scraper._get_pagination_info(page=page_mock, max_pages=1)
-    assert result == [1]
-
-    # Test with no pagination
-    page_mock.query_selector_all.return_value = []
-    result = await scraper._get_pagination_info(page=page_mock, max_pages=None)
-    assert result == [1]
-
-
-@pytest.mark.asyncio
-async def test_get_pagination_info_max_pages_overrides_safety_cap(setup_scraper_mocks):
-    """When --max-pages exceeds MAX_PAGINATION_PAGES, the user value is respected."""
-    mocks = setup_scraper_mocks
-    scraper = mocks["scraper"]
-    page_mock = mocks["page_mock"]
-
-    total = MAX_PAGINATION_PAGES + 20
-    links = []
-    for i in range(1, total + 1):
-        link = AsyncMock()
-        link.inner_text = AsyncMock(return_value=str(i))
-        links.append(link)
-
-    page_mock.query_selector_all.return_value = links
-
-    # Without max_pages: safety cap applies
-    result = await scraper._get_pagination_info(page=page_mock, max_pages=None)
-    assert len(result) == MAX_PAGINATION_PAGES
-
-    # With max_pages > safety cap: user value wins
-    result = await scraper._get_pagination_info(page=page_mock, max_pages=total)
-    assert len(result) == total
-    assert result == list(range(1, total + 1))
-
-
-@pytest.mark.asyncio
-async def test_collect_match_links(setup_scraper_mocks):
-    """Test collecting match links from multiple pages."""
-    mocks = setup_scraper_mocks
-    scraper = mocks["scraper"]
-    context_mock = mocks["context_mock"]
-
-    # Create a mock tab
+def _setup_collection_tab(mocks):
+    """Create a mock tab wired into the context for _collect_match_links tests."""
     tab_mock = AsyncMock(spec=Page)
     tab_mock.goto = AsyncMock()
     tab_mock.wait_for_timeout = AsyncMock()
     tab_mock.close = AsyncMock()
-    context_mock.new_page.return_value = tab_mock
+    mocks["context_mock"].new_page.return_value = tab_mock
+    scraper = mocks["scraper"]
+    scraper.wait_for_match_content = AsyncMock(return_value=True)
+    return tab_mock
 
-    # Mock extract_match_links method
-    scraper.extract_match_links = AsyncMock()
-    scraper.extract_match_links.side_effect = [
-        ["https://oddsportal.com/match1", "https://oddsportal.com/match2"],
-        ["https://oddsportal.com/match2", "https://oddsportal.com/match3"],
+
+@pytest.mark.asyncio
+async def test_collect_match_links_stops_when_page_adds_no_new_links(setup_scraper_mocks):
+    """The walk doesn't trust the pagination widget: it visits #/page/N in
+    order and stops on the first page that contributes 0 new links (an
+    out-of-range fragment re-renders the last page, so everything dedupes)."""
+    mocks = setup_scraper_mocks
+    scraper = mocks["scraper"]
+    tab_mock = _setup_collection_tab(mocks)
+
+    scraper.extract_match_links = AsyncMock(
+        side_effect=[
+            ["https://oddsportal.com/match1", "https://oddsportal.com/match2"],
+            ["https://oddsportal.com/match2", "https://oddsportal.com/match3"],
+            ["https://oddsportal.com/match2", "https://oddsportal.com/match3"],  # nothing new -> stop
+        ]
+    )
+
+    result = await scraper._collect_match_links(
+        base_url="https://oddsportal.com/football/england/premier-league-2023/results/", max_pages=None
+    )
+
+    assert isinstance(result, LinkCollectionResult)
+    assert result.links == [
+        "https://oddsportal.com/match1",
+        "https://oddsportal.com/match2",
+        "https://oddsportal.com/match3",
     ]
-
-    # Call the method under test
-    result = await scraper._collect_match_links(
-        base_url="https://oddsportal.com/football/england/premier-league-2023", pages_to_scrape=[1, 2]
-    )
-
-    # Verify the interactions
-    assert context_mock.new_page.call_count == 2
-    assert tab_mock.goto.call_count == 2
-    assert tab_mock.wait_for_timeout.call_count == 2
-    assert tab_mock.close.call_count == 2
-    assert scraper.extract_match_links.call_count == 2
-
-    # Verify the result is LinkCollectionResult with unique links
-    assert isinstance(result, LinkCollectionResult)
-    assert sorted(result.links) == sorted(
-        ["https://oddsportal.com/match1", "https://oddsportal.com/match2", "https://oddsportal.com/match3"]
-    )
-    assert result.successful_pages == 2
+    assert result.successful_pages == 3
     assert result.failed_pages == []
+    # Pages visited in order via #/page/N fragments, then the walk stopped
+    goto_urls = [call.args[0] for call in tab_mock.goto.call_args_list]
+    assert goto_urls == [
+        "https://oddsportal.com/football/england/premier-league-2023/results/#/page/1",
+        "https://oddsportal.com/football/england/premier-league-2023/results/#/page/2",
+        "https://oddsportal.com/football/england/premier-league-2023/results/#/page/3",
+    ]
+    assert tab_mock.close.call_count == 3
 
 
 @pytest.mark.asyncio
-async def test_collect_match_links_error_handling(setup_scraper_mocks):
-    """Test error handling in collect_match_links method."""
+async def test_collect_match_links_empty_first_page_stops_immediately(setup_scraper_mocks):
+    """An empty page 1 (wrong/empty season URL) ends the walk with 0 links."""
     mocks = setup_scraper_mocks
     scraper = mocks["scraper"]
-    context_mock = mocks["context_mock"]
+    tab_mock = _setup_collection_tab(mocks)
 
-    # Create a mock tab
-    tab_mock = AsyncMock(spec=Page)
-    tab_mock.goto = AsyncMock()
-    tab_mock.wait_for_timeout = AsyncMock()
-    tab_mock.close = AsyncMock()
-    context_mock.new_page.return_value = tab_mock
+    scraper.extract_match_links = AsyncMock(return_value=[])
 
-    # Mock extract_match_links method with error on second page
-    scraper.extract_match_links = AsyncMock()
-    scraper.extract_match_links.side_effect = [["https://oddsportal.com/match1"], Exception("Page error")]
+    result = await scraper._collect_match_links(base_url="https://oddsportal.com/x/y/results/", max_pages=None)
 
-    # Call the method under test
-    result = await scraper._collect_match_links(
-        base_url="https://oddsportal.com/football/england/premier-league-2023", pages_to_scrape=[1, 2]
+    assert result.links == []
+    assert result.successful_pages == 1
+    assert tab_mock.goto.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_collect_match_links_max_pages_is_a_hard_cap(setup_scraper_mocks):
+    """--max-pages caps the walk even while every page keeps adding new links."""
+    mocks = setup_scraper_mocks
+    scraper = mocks["scraper"]
+    tab_mock = _setup_collection_tab(mocks)
+
+    counter = {"n": 0}
+
+    async def unique_links_every_page(page):
+        counter["n"] += 1
+        return [f"https://oddsportal.com/match{counter['n']}"]
+
+    scraper.extract_match_links = AsyncMock(side_effect=unique_links_every_page)
+
+    result = await scraper._collect_match_links(base_url="https://oddsportal.com/x/y/results/", max_pages=3)
+
+    assert tab_mock.goto.call_count == 3
+    assert result.successful_pages == 3
+    assert len(result.links) == 3
+
+
+@pytest.mark.asyncio
+async def test_collect_match_links_default_cap_is_safety_constant(setup_scraper_mocks):
+    """Without --max-pages, MAX_PAGINATION_PAGES bounds a never-ending walk."""
+    mocks = setup_scraper_mocks
+    scraper = mocks["scraper"]
+    tab_mock = _setup_collection_tab(mocks)
+
+    counter = {"n": 0}
+
+    async def unique_links_every_page(page):
+        counter["n"] += 1
+        return [f"https://oddsportal.com/match{counter['n']}"]
+
+    scraper.extract_match_links = AsyncMock(side_effect=unique_links_every_page)
+
+    result = await scraper._collect_match_links(base_url="https://oddsportal.com/x/y/results/", max_pages=None)
+
+    assert tab_mock.goto.call_count == MAX_PAGINATION_PAGES
+    assert len(result.links) == MAX_PAGINATION_PAGES
+
+
+@pytest.mark.asyncio
+async def test_collect_match_links_single_failed_page_does_not_stop_walk(setup_scraper_mocks):
+    """One failed page is recorded and skipped; the walk continues (a
+    transient failure must not truncate the season)."""
+    mocks = setup_scraper_mocks
+    scraper = mocks["scraper"]
+    tab_mock = _setup_collection_tab(mocks)
+
+    scraper.extract_match_links = AsyncMock(
+        side_effect=[
+            ["https://oddsportal.com/match1"],
+            Exception("Page error"),
+            ["https://oddsportal.com/match2"],
+            ["https://oddsportal.com/match2"],  # nothing new -> stop
+        ]
     )
 
-    # Verify the result is LinkCollectionResult with successful page links and tracked failure
-    assert isinstance(result, LinkCollectionResult)
-    assert result.links == ["https://oddsportal.com/match1"]
-    assert result.successful_pages == 1
+    result = await scraper._collect_match_links(base_url="https://oddsportal.com/x/y/results/", max_pages=None)
+
+    assert result.links == ["https://oddsportal.com/match1", "https://oddsportal.com/match2"]
+    assert result.successful_pages == 3
     assert result.failed_pages == [2]
-    assert tab_mock.close.call_count == 2  # Should still close tabs even after error
+    assert tab_mock.close.call_count == 4  # Should still close tabs even after error
 
 
-class TestFillPaginationGaps:
-    """Tests for _fill_pagination_gaps behavior."""
+@pytest.mark.asyncio
+async def test_collect_match_links_stops_after_consecutive_failures(setup_scraper_mocks):
+    """Consecutive page failures (site down / blocked) stop the walk early
+    instead of marching to the hard cap."""
+    from oddsharvester.utils.constants import MAX_CONSECUTIVE_PAGE_FAILURES
+
+    mocks = setup_scraper_mocks
+    scraper = mocks["scraper"]
+    tab_mock = _setup_collection_tab(mocks)
+
+    scraper.extract_match_links = AsyncMock(side_effect=Exception("Page error"))
+
+    result = await scraper._collect_match_links(base_url="https://oddsportal.com/x/y/results/", max_pages=None)
+
+    assert result.links == []
+    assert result.successful_pages == 0
+    assert result.failed_pages == list(range(1, MAX_CONSECUTIVE_PAGE_FAILURES + 1))
+    assert tab_mock.goto.call_count == MAX_CONSECUTIVE_PAGE_FAILURES
+
+
+# -- _resolve_historic_results_url (plans/006 P5) ------------------------------
+
+
+class _FakeResponse:
+    """Minimal stand-in for a Playwright Response (status + final URL)."""
+
+    def __init__(self, status: int, url: str):
+        self.status = status
+        self.url = url
+
+
+class TestResolveHistoricResultsUrl:
+    SUFFIXED = "https://www.oddsportal.com/football/cyprus/cyprus-league-2025-2026/results/"
+    BARE = "https://www.oddsportal.com/football/cyprus/cyprus-league/results/"
 
     @pytest.fixture
     def scraper(self, setup_scraper_mocks):
         return setup_scraper_mocks["scraper"]
 
-    def test_single_page(self, scraper):
-        """Single page returns as-is."""
-        assert scraper._fill_pagination_gaps([1]) == [1]
+    @pytest.fixture
+    def page_mock(self, setup_scraper_mocks):
+        return setup_scraper_mocks["page_mock"]
 
-    def test_empty_list(self, scraper):
-        """Empty list returns as-is."""
-        assert scraper._fill_pagination_gaps([]) == []
+    @pytest.mark.asyncio
+    async def test_first_candidate_served_is_used(self, scraper, page_mock):
+        """An archived season: the suffixed URL answers 200 and wins."""
+        page_mock.goto = AsyncMock(return_value=_FakeResponse(200, self.SUFFIXED))
 
-    def test_consecutive_pages(self, scraper):
-        """Consecutive pages are returned sorted."""
-        assert scraper._fill_pagination_gaps([3, 1, 2]) == [1, 2, 3]
+        resolved = await scraper._resolve_historic_results_url(page=page_mock, candidates=[self.SUFFIXED, self.BARE])
 
-    def test_gap_filling(self, scraper):
-        """Gaps between discovered pages are filled (OddsPortal ellipsis)."""
-        result = scraper._fill_pagination_gaps([1, 2, 3, 27])
-        assert result == list(range(1, 28))
+        assert resolved == self.SUFFIXED
+        assert page_mock.goto.call_count == 1
 
-    def test_deduplication(self, scraper):
-        """Duplicate pages are deduplicated via max()."""
-        assert scraper._fill_pagination_gaps([1, 2, 2, 3, 3]) == [1, 2, 3]
+    @pytest.mark.asyncio
+    async def test_404_falls_back_to_next_candidate(self, scraper, page_mock):
+        """An in-progress season: the archive 404s, the bare URL serves it."""
+        page_mock.goto = AsyncMock(
+            side_effect=[_FakeResponse(404, self.SUFFIXED), _FakeResponse(200, self.BARE)],
+        )
 
-    def test_large_page_list(self, scraper):
-        """Large page lists are returned in full (cap is applied in _get_pagination_info)."""
-        pages = list(range(1, MAX_PAGINATION_PAGES + 20))
-        result = scraper._fill_pagination_gaps(pages)
-        assert result == pages
+        resolved = await scraper._resolve_historic_results_url(page=page_mock, candidates=[self.SUFFIXED, self.BARE])
 
-    def test_under_safety_cap(self, scraper):
-        """Pages under the safety cap are returned in full."""
-        pages = list(range(1, 11))
-        result = scraper._fill_pagination_gaps(pages)
-        assert result == list(range(1, 11))
+        assert resolved == self.BARE
+        assert page_mock.goto.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_redirect_to_bare_falls_back(self, scraper, page_mock):
+        """OddsPortal sometimes redirects a missing archive to the bare URL
+        instead of 404ing — the redirect is treated as 'archive missing'."""
+        page_mock.goto = AsyncMock(
+            side_effect=[
+                _FakeResponse(200, self.BARE),  # requested SUFFIXED, landed on BARE
+                _FakeResponse(200, self.BARE),
+            ],
+        )
+
+        resolved = await scraper._resolve_historic_results_url(page=page_mock, candidates=[self.SUFFIXED, self.BARE])
+
+        assert resolved == self.BARE
+        assert page_mock.goto.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_trailing_slash_difference_is_not_a_redirect(self, scraper, page_mock):
+        page_mock.goto = AsyncMock(return_value=_FakeResponse(200, self.SUFFIXED.rstrip("/")))
+
+        resolved = await scraper._resolve_historic_results_url(page=page_mock, candidates=[self.SUFFIXED])
+
+        assert resolved == self.SUFFIXED
+
+    @pytest.mark.asyncio
+    async def test_all_candidates_failing_raises(self, scraper, page_mock):
+        page_mock.goto = AsyncMock(
+            side_effect=[_FakeResponse(404, self.SUFFIXED), _FakeResponse(404, self.BARE)],
+        )
+
+        with pytest.raises(ValueError, match="No results URL is served"):
+            await scraper._resolve_historic_results_url(page=page_mock, candidates=[self.SUFFIXED, self.BARE])
+
+    @pytest.mark.asyncio
+    async def test_none_response_is_accepted(self, scraper, page_mock):
+        """Defensive: goto may return None (e.g. same-document navigation);
+        treat it as served rather than guessing."""
+        page_mock.goto = AsyncMock(return_value=None)
+
+        resolved = await scraper._resolve_historic_results_url(page=page_mock, candidates=[self.SUFFIXED])
+
+        assert resolved == self.SUFFIXED

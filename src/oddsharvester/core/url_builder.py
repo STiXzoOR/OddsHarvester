@@ -30,11 +30,24 @@ class URLBuilder:
     """
 
     @staticmethod
-    def get_historic_matches_url(
+    def get_historic_matches_url_candidates(
         sport: str, league: str, season: str | None = None, base_url: str | None = None
-    ) -> str:
+    ) -> list[str]:
         """
-        Constructs the URL for historical matches of a specific sport league and season.
+        Constructs the ordered candidate URLs for a league season's results page.
+
+        OddsPortal serves the in-progress season at the bare league URL (no
+        year suffix) and archives finished seasons under a suffixed URL. The
+        cutover moment is not knowable from the calendar (the old
+        `end_year == current_year` heuristic broke the moment a season
+        finished: the bare URL went empty before the suffixed archive
+        existed). Instead the suffixed archive URL is listed FIRST and the
+        bare URL is appended as a fallback — but only when the requested
+        season could still be the currently-served one (season end year >=
+        current calendar year); falling back for an older season would
+        silently scrape the wrong season's data. Callers probe candidates in
+        order (see OddsPortalScraper._resolve_historic_results_url) and use
+        the first one OddsPortal actually serves.
 
         Args:
             sport (str): The sport for which the URL is required (e.g., "football", "tennis", "baseball").
@@ -43,10 +56,10 @@ class URLBuilder:
                 - a single year (e.g., "2024")
                 - a range in 'YYYY-YYYY' format (e.g., "2023-2024")
                 - the literal string "current" (case-insensitive), None, or empty string for the current season
-            base_url (Optional[str]): When provided, rebases the returned URL onto this scheme+host.
+            base_url (Optional[str]): When provided, rebases the returned URLs onto this scheme+host.
 
         Returns:
-            str: The constructed URL for the league and season.
+            list[str]: Candidate URLs, most specific first.
 
         Raises:
             ValueError: If the season is provided but does not follow the expected format(s).
@@ -61,12 +74,17 @@ class URLBuilder:
         if alias_slug:
             league_url = league_url.rsplit("/", 1)[0] + "/" + alias_slug
 
+        bare = rebase_url(f"{league_url}/results/", base_url)
+
         # Treat missing season as current
         if not season:
-            return rebase_url(f"{league_url}/results/", base_url)
+            return [bare]
+
+        current_year = datetime.now(UTC).year
 
         if re.match(r"^\d{4}$", season):
-            return rebase_url(f"{league_url}-{season}/results/", base_url)
+            suffixed = rebase_url(f"{league_url}-{season}/results/", base_url)
+            return [suffixed, bare] if int(season) >= current_year else [suffixed]
 
         if re.match(r"^\d{4}-\d{4}$", season):
             start_year, end_year = map(int, season.split("-"))
@@ -75,18 +93,28 @@ class URLBuilder:
                     f"Invalid season range: {season}. The second year must be exactly one year after the first."
                 )
 
-            # Special handling for baseball leagues
+            # Special handling for baseball leagues (single-year suffix)
             if sport.lower() == "baseball":
-                return rebase_url(f"{league_url}-{start_year}/results/", base_url)
+                suffixed = rebase_url(f"{league_url}-{start_year}/results/", base_url)
+            else:
+                suffixed = rebase_url(f"{league_url}-{season}/results/", base_url)
 
-            # OddsPortal serves the current season at the base URL (no year suffix)
-            current_year = datetime.now(UTC).year
-            if end_year == current_year:
-                return rebase_url(f"{league_url}/results/", base_url)
-
-            return rebase_url(f"{league_url}-{season}/results/", base_url)
+            return [suffixed, bare] if end_year >= current_year else [suffixed]
 
         raise ValueError(f"Invalid season format: {season}. Expected format: 'YYYY' or 'YYYY-YYYY'")
+
+    @staticmethod
+    def get_historic_matches_url(
+        sport: str, league: str, season: str | None = None, base_url: str | None = None
+    ) -> str:
+        """
+        Best-guess single results URL for a league season (first probe candidate).
+
+        Prefer `get_historic_matches_url_candidates` + runtime probing when a
+        live page is available; this single-URL form exists for callers that
+        can't probe (scripts, logging).
+        """
+        return URLBuilder.get_historic_matches_url_candidates(sport, league, season, base_url)[0]
 
     @staticmethod
     def get_upcoming_matches_url(sport: str, date: str, league: str | None = None, base_url: str | None = None) -> str:

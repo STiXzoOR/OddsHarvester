@@ -6,6 +6,7 @@ import logging
 import random
 import re
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bs4 import BeautifulSoup
@@ -17,6 +18,7 @@ from oddsharvester.core.browser.selection import (
     BOOKIES_FILTER_STRATEGY,
     SelectionManager,
 )
+from oddsharvester.core.exceptions import MarketExtractionError, ScraperError
 from oddsharvester.core.odds_portal_market_extractor import OddsPortalMarketExtractor
 from oddsharvester.core.odds_portal_selectors import OddsPortalSelectors
 from oddsharvester.core.playwright_manager import PlaywrightManager
@@ -27,12 +29,14 @@ from oddsharvester.utils.constants import (
     DEFAULT_REQUEST_DELAY_S,
     DYNAMIC_CONTENT_WAIT_MS,
     H2H_FRAGMENT_RESOLVE_TIMEOUT_MS,
+    MATCH_CONTENT_WAIT_TIMEOUT_MS,
     MATCH_RETRY_BASE_DELAY,
     MATCH_RETRY_MAX_ATTEMPTS,
     MATCH_RETRY_MAX_DELAY,
     NAVIGATION_TIMEOUT_MS,
     ODDS_FORMAT_SELECTOR_TIMEOUT_MS,
     ODDS_FORMAT_WAIT_MS,
+    ODDS_TABLE_SELECTOR_TIMEOUT_MS,
     ODDSPORTAL_BASE_URL,
     REQUEST_DELAY_JITTER_FACTOR,
     SELECTOR_TIMEOUT_MS,
@@ -173,6 +177,52 @@ def _row_has_started(row) -> bool:
     return not _KICKOFF_TIME_RE.match(text)
 
 
+# Match-page URL shapes, verified against live HAR fixtures (2026-06-11):
+#   standard: /<sport>/<country>/<league>/<teams-slug>-<8-char-id>/
+#             e.g. /football/england/premier-league/leicester-brentford-xQ77QTN0/
+#   h2h:      /<sport>/h2h/<team>-<8-char-id>/<team>-<8-char-id>/[#<match-id>]
+#             e.g. /football/h2h/brentford-xYe7DwID/leicester-KrrdAMyI/#xQ77QTN0
+# Both reduce to: >=4 path segments whose LAST segment ends in "-<8-char id>".
+# The lookahead requires at least one digit/uppercase inside the id so that
+# all-lowercase dictionary tails ("club-friendly", "standings-overall") never
+# false-positive; a real base62 id is all-lowercase with p ~= 0.1%.
+_MATCH_LINK_PATH_RE = re.compile(
+    r"^/[A-Za-z0-9-]+(?:/[A-Za-z0-9-]+){2,}"  # sport + at least 2 more segments
+    r"/[A-Za-z0-9][A-Za-z0-9-]*-(?=[a-z]*[A-Z0-9])[A-Za-z0-9]{8}/?$"  # <slug>-<8-char id>
+)
+
+
+def _is_match_link(href: str) -> bool:
+    """Return True if an anchor href has the shape of an OddsPortal match page.
+
+    Layout-proof replacement for per-row-layout selectors: league pages,
+    tournament pages (rows grouped by stage carry no `eventRow` class), and
+    future layout tweaks all reduce to "anchors that look like match pages".
+    Non-match anchors (league self-link, standings, outrights) don't carry the
+    trailing 8-char match id and are rejected.
+    """
+    try:
+        path = urlsplit(href).path
+    except ValueError:
+        return False
+    return bool(_MATCH_LINK_PATH_RE.match(path))
+
+
+def _has_offscreen_ancestor(element) -> bool:
+    """True if any ancestor of a BeautifulSoup node is CSS-hidden/offscreen.
+
+    Generalizes `_is_offscreen_row` for the document-wide anchor scan, where
+    the phantom-duplicate container (issue #61) is an ancestor of the anchor
+    rather than the iterated row itself.
+    """
+    for parent in element.parents:
+        if parent.name is None:
+            continue
+        if _is_offscreen_row(parent):
+            return True
+    return False
+
+
 def _extract_fragment_match_id(match_link: str) -> str | None:
     """
     Extract the URL fragment as a match id from a match link.
@@ -189,6 +239,26 @@ def _extract_fragment_match_id(match_link: str) -> str | None:
     if not fragment or "/" in fragment:
         return None
     return fragment
+
+
+# Predicate for Page.wait_for_function: listing content is rendered once an
+# event row (league layout) OR a match-shaped anchor (tournament/stage layout)
+# is attached. arg = [event_row_css, match_path_pattern].
+_MATCH_CONTENT_PREDICATE_JS = """
+([eventRowSelector, matchPathPattern]) => {
+    if (document.querySelector(eventRowSelector)) {
+        return true;
+    }
+    const re = new RegExp(matchPathPattern);
+    return Array.from(document.querySelectorAll('a[href]')).some((a) => {
+        try {
+            return re.test(new URL(a.getAttribute('href'), window.location.origin).pathname);
+        } catch (e) {
+            return false;
+        }
+    });
+}
+"""
 
 
 class BaseScraper:
@@ -278,6 +348,36 @@ class BaseScraper:
         except Exception as e:
             self.logger.error(f"Error while setting odds format: {e}", exc_info=True)
 
+    async def wait_for_match_content(self, page: Page, timeout_ms: int = MATCH_CONTENT_WAIT_TIMEOUT_MS) -> bool:
+        """
+        Explicitly wait until listing content is rendered before extracting links.
+
+        OddsPortal listing pages render event rows client-side well after
+        `domcontentloaded`; a timed wait alone races the render (the same
+        command returned 0 links one run and 50 the next). Waits until either
+        an event row (league layout) or a match-shaped anchor (tournament
+        layout) is attached.
+
+        Returns:
+            bool: True if content appeared, False on timeout (fail-open: the
+            caller proceeds and extraction reports 0 links if truly empty).
+        """
+        try:
+            await page.wait_for_function(
+                _MATCH_CONTENT_PREDICATE_JS,
+                arg=[OddsPortalSelectors.EVENT_ROW_CSS, _MATCH_LINK_PATH_RE.pattern],
+                timeout=timeout_ms,
+            )
+            return True
+        except TimeoutError:
+            self.logger.warning(
+                f"No event rows or match-shaped links rendered within {timeout_ms}ms — page may be empty."
+            )
+            return False
+        except Exception as e:
+            self.logger.warning(f"Error while waiting for match content: {e}")
+            return False
+
     async def extract_match_links(
         self,
         page: Page,
@@ -287,12 +387,15 @@ class BaseScraper:
         """
         Extract and parse match links from the current page.
 
-        Event rows on OddsPortal listing pages are grouped by date: the first
-        row of a group carries a `[data-testid='date-header']` element, and
-        subsequent rows in the same group inherit that date. When `date_filter`
-        is provided, rows are iterated in document order, the "current" date
-        header is tracked, and only rows whose group matches the filter are
-        kept.
+        Links are recognized by href shape (`_is_match_link`), not by row
+        layout. Event rows on OddsPortal listing pages are grouped by date: the
+        first row of a group carries a `[data-testid='date-header']` element,
+        and subsequent rows in the same group inherit that date. When
+        `date_filter` is provided, rows are iterated in document order, the
+        "current" date header is tracked, and only rows whose group matches the
+        filter are kept. When the row layout yields nothing and no date_filter
+        is requested (tournament pages), a document-wide href-pattern scan is
+        used instead.
 
         Args:
             page (Page): A Playwright Page instance for this task.
@@ -351,12 +454,32 @@ class BaseScraper:
 
                 for link in row.find_all("a", href=True):
                     href = link["href"]
-                    if len(href.strip("/").split("/")) <= 3:
+                    if not _is_match_link(href):
                         continue
                     full_url = f"{self.base_url or ODDSPORTAL_BASE_URL}{href}"
                     if full_url not in seen:
                         seen.add(full_url)
                         match_links.append(full_url)
+
+            # Layout-independent fallback: tournament pages group rows by stage
+            # and carry no `eventRow` class, so the row loop finds nothing.
+            # Scan the whole document for match-shaped anchors instead. Only
+            # taken without a date_filter (the filter needs row/date-header
+            # context; degrading open there would scrape every listed date).
+            used_pattern_fallback = False
+            if not match_links and date_filter is None:
+                match_links = self._extract_match_links_by_pattern(soup)
+                used_pattern_fallback = bool(match_links)
+                if used_pattern_fallback:
+                    if skip_started:
+                        self.logger.warning(
+                            "Layout fallback cannot detect started matches (no event rows); "
+                            "skip_started degraded open — started matches may be included."
+                        )
+                    self.logger.info(
+                        f"No event-row links found ({len(event_rows)} event rows); extracted "
+                        f"{len(match_links)} match links via layout-independent href scan."
+                    )
 
             started_suffix = f", {started_filtered_out_count} started/finished rows skipped" if skip_started else ""
             if date_filter is not None:
@@ -388,6 +511,35 @@ class BaseScraper:
         except Exception as e:
             self.logger.error(f"Error extracting match links: {e}", exc_info=True)
             return []
+
+    def _extract_match_links_by_pattern(self, soup: BeautifulSoup) -> list[str]:
+        """
+        Collect match links from the whole document by href shape alone.
+
+        Used when the event-row layout yields nothing (e.g. tournament pages
+        whose rows are grouped by stage). Anchors inside CSS-hidden containers
+        are skipped (issue #61 phantom duplicates). Deduplicates preserving
+        document order.
+        """
+        seen: set[str] = set()
+        match_links: list[str] = []
+        offscreen_skipped_count = 0
+
+        for anchor in soup.find_all("a", href=True):
+            href = anchor["href"]
+            if not _is_match_link(href):
+                continue
+            if _has_offscreen_ancestor(anchor):
+                offscreen_skipped_count += 1
+                continue
+            full_url = f"{self.base_url or ODDSPORTAL_BASE_URL}{href}"
+            if full_url not in seen:
+                seen.add(full_url)
+                match_links.append(full_url)
+
+        if offscreen_skipped_count:
+            self.logger.info(f"Pattern scan skipped {offscreen_skipped_count} offscreen anchors.")
+        return match_links
 
     async def extract_match_odds(
         self,
@@ -534,8 +686,10 @@ class BaseScraper:
                 f"Failed to scrape {result.stats.failed} URLs "
                 f"({retryable_count} retryable, {result.stats.failed - retryable_count} permanent)"
             )
-            # Log error breakdown
+            # Aggregate failure reasons so flakiness is measurable, not vibes
             error_breakdown = result.get_error_breakdown()
+            reasons = ", ".join(f"{error_type}={len(urls)}" for error_type, urls in sorted(error_breakdown.items()))
+            self.logger.warning(f"Failure reasons: {reasons}")
             for error_type, urls in error_breakdown.items():
                 self.logger.debug(f"  {error_type}: {len(urls)} URLs")
 
@@ -552,7 +706,7 @@ class BaseScraper:
         preview_submarkets_only: bool = False,
         bookies_filter: BookiesFilter = BookiesFilter.ALL,
         period: Enum | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         """
         Scrape data for a specific match based on the desired markets.
 
@@ -569,61 +723,88 @@ class BaseScraper:
             period: The period enum to scrape odds for (FootballPeriod, TennisPeriod, or BasketballPeriod).
 
         Returns:
-            Optional[Dict[str, Any]]: A dictionary containing scraped data, or None if scraping fails.
+            Dict[str, Any]: A dictionary containing scraped data.
+
+        Raises:
+            ScraperError: When match details cannot be extracted (the react
+                event header never rendered or was unparseable).
+            MarketExtractionError: When markets are requested but the odds
+                table never rendered.
+            Exception: Navigation errors propagate from Playwright.
+
+        Failures raise (with a classifiable reason) instead of returning None
+        so the retry wrapper in `extract_match_odds` actually retries them —
+        the dominant failure mode is a render race that a re-navigation fixes.
         """
         self.logger.info(f"Scraping match: {match_link}")
 
-        try:
-            # Navigate to the match page with extended timeout
-            await page.goto(match_link, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+        # Navigate to the match page with extended timeout
+        await page.goto(match_link, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
 
-            # Wait a bit for dynamic content to load
-            await page.wait_for_timeout(DYNAMIC_CONTENT_WAIT_MS)
+        # Wait a bit for dynamic content to load
+        await page.wait_for_timeout(DYNAMIC_CONTENT_WAIT_MS)
 
-            # Apply bookmaker filter before extracting odds
-            await self.selection_manager.ensure_selected(
-                page=page,
-                target_value=bookies_filter.value,
-                display_label=BookiesFilter.get_display_label(bookies_filter),
-                strategy=BOOKIES_FILTER_STRATEGY,
+        # Apply bookmaker filter before extracting odds
+        await self.selection_manager.ensure_selected(
+            page=page,
+            target_value=bookies_filter.value,
+            display_label=BookiesFilter.get_display_label(bookies_filter),
+            strategy=BOOKIES_FILTER_STRATEGY,
+        )
+
+        match_details = await self._extract_match_details_event_header(page, match_link)
+
+        if not match_details:
+            raise ScraperError(
+                "react-event-header missing or unparseable — no match details extracted",
+                url=match_link,
             )
 
-            match_details = await self._extract_match_details_event_header(page, match_link)
-
-            if not match_details:
-                self.logger.warning(
-                    f"No match details found for {match_link} - page may be unavailable or structure changed"
+        if markets:
+            await self._wait_for_odds_table(page=page, match_link=match_link)
+            self.logger.info(f"Scraping markets: {markets}")
+            try:
+                # Convert period enum to internal value for market extractor
+                # If period is None, get_internal_value will return None and market extractor will use default
+                period_internal = period.get_internal_value(period) if period else None
+                market_data = await self.market_extractor.scrape_markets(
+                    page=page,
+                    sport=sport,
+                    markets=markets,
+                    period=period_internal,
+                    scrape_odds_history=scrape_odds_history,
+                    target_bookmaker=target_bookmaker,
+                    preview_submarkets_only=preview_submarkets_only,
                 )
-                return None
+                if market_data:
+                    match_details.update(market_data)
+                else:
+                    self.logger.warning(f"No market data found for {match_link}")
+            except Exception as market_error:
+                self.logger.error(f"Error scraping markets for {match_link}: {market_error}")
+                # Continue without market data rather than failing completely
 
-            if markets:
-                self.logger.info(f"Scraping markets: {markets}")
-                try:
-                    # Convert period enum to internal value for market extractor
-                    # If period is None, get_internal_value will return None and market extractor will use default
-                    period_internal = period.get_internal_value(period) if period else None
-                    market_data = await self.market_extractor.scrape_markets(
-                        page=page,
-                        sport=sport,
-                        markets=markets,
-                        period=period_internal,
-                        scrape_odds_history=scrape_odds_history,
-                        target_bookmaker=target_bookmaker,
-                        preview_submarkets_only=preview_submarkets_only,
-                    )
-                    if market_data:
-                        match_details.update(market_data)
-                    else:
-                        self.logger.warning(f"No market data found for {match_link}")
-                except Exception as market_error:
-                    self.logger.error(f"Error scraping markets for {match_link}: {market_error}")
-                    # Continue without market data rather than failing completely
+        return match_details
 
-            return match_details
+    async def _wait_for_odds_table(self, page: Page, match_link: str) -> None:
+        """
+        Wait for the bookmaker odds table to be attached before market parsing.
 
-        except Exception as e:
-            self.logger.error(f"Error scraping match data from {match_link}: {e}")
-            return None
+        Match pages render the odds table client-side after the event header;
+        parsing too early silently yields zero odds. Raises a retryable
+        MarketExtractionError on timeout so the failure reason is measurable.
+        """
+        try:
+            await page.wait_for_selector(
+                OddsPortalSelectors.ODDS_TABLE_READY_CSS,
+                state="attached",
+                timeout=ODDS_TABLE_SELECTOR_TIMEOUT_MS,
+            )
+        except TimeoutError as e:
+            raise MarketExtractionError(
+                f"Odds table not rendered before market extraction (waited {ODDS_TABLE_SELECTOR_TIMEOUT_MS}ms)",
+                url=match_link,
+            ) from e
 
     def _resolved_browser_timezone(self) -> ZoneInfo:
         """
