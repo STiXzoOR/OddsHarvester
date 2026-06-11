@@ -112,7 +112,16 @@ def decrypt_feed(raw: bytes) -> Any:
 
     Wire format: ``base64( base64(AES-CBC ciphertext) : <hex IV> )`` → PKCS7
     strip → (gzip) → JSON. Raises on a malformed/rotated blob — callers treat
-    that as "fall back to the browser path", never a crash."""
+    that as "fall back to the browser path", never a crash.
+
+    Note (2026-06-11): a bare urllib request (no real browser session) is
+    intermittently answered with a ~156-byte anti-bot **URL-echo stub**
+    (``URL:/ajax-...``) instead of the feed; it's detected here and raised
+    distinctly so the caller falls back rather than emits a confusing decode
+    error. The robust production fetcher shares the browser session — see the
+    ``fetch_bytes`` note on :func:`collect_links_via_api`."""
+    if raw[:4] == b"URL:":
+        raise ValueError("anti-bot URL-echo stub (no real feed — needs a browser session)")
     outer = base64.b64decode(raw).decode("ascii")
     b64cipher, hex_iv = outer.rsplit(":", 1)
     cipher = base64.b64decode(b64cipher)

@@ -45,6 +45,14 @@ def test_decrypt_feed_raises_on_garbage() -> None:
         api.decrypt_feed(base64.b64encode(b"not-a-valid:blob"))
 
 
+def test_decrypt_feed_detects_anti_bot_stub() -> None:
+    # A bare (sessionless) request gets a ~156-byte URL-echo stub; it must raise
+    # distinctly so the caller falls back instead of emitting a decode error.
+    stub = b"URL:/ajax-sport-country-tournament-archive_/1/M1LNWYP7/X0/1/0/"
+    with pytest.raises(ValueError, match="anti-bot"):
+        api.decrypt_feed(stub)
+
+
 # --- identity parse ----------------------------------------------------------
 def test_parse_archive_identity_reads_pageoutrightsvar() -> None:
     html = 'x var pageOutrightsVar = \'{"id":"M1LNWYP7","sid":1,"cid":61}\'; y'
