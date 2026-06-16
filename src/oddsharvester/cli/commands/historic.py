@@ -29,6 +29,15 @@ logger = logging.getLogger(__name__)
     callback=validate_max_pages,
     help="Maximum number of pages to scrape.",
 )
+@click.option(
+    "--resume-from",
+    "resume_from",
+    type=str,
+    default=None,
+    help="Path to a previously-scraped JSON archive; already-captured match links "
+    "are skipped this pass (capture-once targets). Omit for in-place-refresh "
+    "targets that must re-scrape every pass (e.g. a running tournament).",
+)
 @click.pass_context
 def historic(ctx, **kwargs):
     """Scrape historical odds for a league/season."""
@@ -80,6 +89,7 @@ def historic(ctx, **kwargs):
                 concurrency_tasks=kwargs.get("concurrency_tasks", 3),
                 use_api_listing=kwargs.get("use_api_listing"),
                 incremental_path=incremental_path,
+                resume_from=kwargs.get("resume_from"),
             )
         )
 
@@ -100,6 +110,22 @@ def historic(ctx, **kwargs):
                 reasons = ", ".join(f"{error_type}={len(urls)}" for error_type, urls in sorted(breakdown.items()))
                 click.echo(f"Failure reasons: {reasons}", err=True)
                 click.echo(f"Failed URLs: {[f.url for f in scraped_data.failed]}", err=True)
+        elif scraped_data and scraped_data.stats.skipped_resume > 0 and scraped_data.stats.total_urls == 0:
+            # Clean resume no-op: every discovered link was already archived. Write
+            # an empty array to --output (a completed-with-nothing-new run) and exit
+            # 0 so the caller reads "caught up", NOT a failure.
+            if incremental_path:
+                store_data(
+                    storage_type=storage.value if storage else "local",
+                    data=[],
+                    storage_format=storage_format.value if storage_format else "json",
+                    file_path=kwargs.get("file_path"),
+                    append=False,
+                )
+            click.echo(
+                f"Nothing new to scrape: all {scraped_data.stats.skipped_resume} "
+                "discovered links already archived (resume)."
+            )
         else:
             logger.error("Scraper did not return valid data.")
             sys.exit(1)

@@ -74,6 +74,10 @@ class ScrapeStats:
     successful: int = 0
     failed: int = 0
     partial: int = 0
+    # Links discovered this pass but skipped because a --resume-from archive
+    # already holds them (capture-once targets). > 0 with total_urls == 0 marks a
+    # clean "nothing new to scrape" no-op, distinct from a genuine empty result.
+    skipped_resume: int = 0
 
     @property
     def success_rate(self) -> float:
@@ -89,6 +93,7 @@ class ScrapeStats:
             "successful": self.successful,
             "failed": self.failed,
             "partial": self.partial,
+            "skipped_resume": self.skipped_resume,
             "success_rate": f"{self.success_rate:.1f}%",
         }
 

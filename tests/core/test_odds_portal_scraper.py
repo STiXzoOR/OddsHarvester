@@ -1,4 +1,5 @@
 from datetime import date
+import json
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 from playwright.async_api import Browser, BrowserContext, Page
@@ -169,6 +170,80 @@ async def test_scrape_historic(url_builder_mock, setup_scraper_mocks):
     assert isinstance(result, ScrapeResult)
     assert len(result.success) == 2
     assert result.stats.successful == 2
+
+
+def test_load_resume_links(tmp_path):
+    """Resume archive -> set of path-keyed match links (trailing-slash safe);
+    missing/non-list file -> empty set so a first pass resumes nothing."""
+    from oddsharvester.core.odds_portal_scraper import _load_resume_links
+
+    arc = tmp_path / "archive.json"
+    arc.write_text(
+        json.dumps(
+            [
+                {"match_link": "https://oddsportal.com/match1/"},  # trailing slash
+                {"match_link": "https://oddsportal.com/match2"},
+                {"no_link": True},  # ignored
+            ]
+        )
+    )
+    assert _load_resume_links(str(arc)) == {"/match1", "/match2"}
+    assert _load_resume_links(str(tmp_path / "absent.json")) == set()
+    bad = tmp_path / "bad.json"
+    bad.write_text("{}")  # non-list -> empty
+    assert _load_resume_links(str(bad)) == set()
+
+
+def _resume_scraper(setup_scraper_mocks, url_builder_mock, links):
+    """A scrape_historic harness primed with `links` discovered, extract mocked."""
+    scraper = setup_scraper_mocks["scraper"]
+    candidates = ["https://oddsportal.com/football/x/results/"]
+    url_builder_mock.get_historic_matches_url_candidates.return_value = candidates
+    scraper._resolve_historic_results_url = AsyncMock(return_value=candidates[0])
+    scraper._collect_match_links = AsyncMock(
+        return_value=LinkCollectionResult(links=list(links), successful_pages=1, failed_pages=[])
+    )
+    scraper._prepare_page_for_scraping = AsyncMock()
+    return scraper
+
+
+@pytest.mark.asyncio
+@patch("oddsharvester.core.odds_portal_scraper.URLBuilder")
+async def test_scrape_historic_resume_skips_archived_links(url_builder_mock, setup_scraper_mocks, tmp_path):
+    """resume_from drops links the archive already holds; only the rest are scraped,
+    and the count of skipped links is surfaced on the result."""
+    links = ["https://oddsportal.com/match1", "https://oddsportal.com/match2"]
+    scraper = _resume_scraper(setup_scraper_mocks, url_builder_mock, links)
+    scraper.extract_match_odds = AsyncMock(
+        return_value=ScrapeResult(success=[{"match": "2"}], stats=ScrapeStats(total_urls=1, successful=1))
+    )
+    arc = tmp_path / "archive.json"
+    arc.write_text(json.dumps([{"match_link": "https://oddsportal.com/match1"}]))
+
+    result = await scraper.scrape_historic(sport="football", league="x", season="2024", resume_from=str(arc))
+
+    assert scraper.extract_match_odds.call_args.kwargs["match_links"] == ["https://oddsportal.com/match2"]
+    assert result.stats.skipped_resume == 1
+
+
+@pytest.mark.asyncio
+@patch("oddsharvester.core.odds_portal_scraper.URLBuilder")
+async def test_scrape_historic_resume_all_archived_is_noop(url_builder_mock, setup_scraper_mocks, tmp_path):
+    """Every discovered link already archived -> scrape_historic short-circuits:
+    extract is never called and the result is a FLAGGED no-op (skipped_resume>0,
+    total_urls==0), distinct from a genuine empty scrape."""
+    links = ["https://oddsportal.com/match1", "https://oddsportal.com/match2"]
+    scraper = _resume_scraper(setup_scraper_mocks, url_builder_mock, links)
+    scraper.extract_match_odds = AsyncMock()
+    arc = tmp_path / "archive.json"
+    arc.write_text(json.dumps([{"match_link": link} for link in links]))
+
+    result = await scraper.scrape_historic(sport="football", league="x", season="2024", resume_from=str(arc))
+
+    scraper.extract_match_odds.assert_not_called()
+    assert result.stats.total_urls == 0
+    assert result.stats.skipped_resume == 2
+    assert result.success == []
 
 
 @pytest.mark.asyncio

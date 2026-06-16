@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+import json
 import random
 from urllib.parse import urlsplit
 
@@ -9,7 +10,7 @@ from playwright.async_api import Page
 from oddsharvester.core import listing_api
 from oddsharvester.core.base_scraper import BaseScraper
 from oddsharvester.core.odds_portal_selectors import OddsPortalSelectors
-from oddsharvester.core.scrape_result import ScrapeResult
+from oddsharvester.core.scrape_result import ScrapeResult, ScrapeStats
 from oddsharvester.core.url_builder import URLBuilder
 from oddsharvester.utils.bookies_filter_enum import BookiesFilter
 from oddsharvester.utils.constants import (
@@ -27,6 +28,28 @@ from oddsharvester.utils.constants import (
 def _url_path_key(url: str) -> str:
     """Normalized path of a URL for redirect comparison (trailing-slash safe)."""
     return urlsplit(url).path.rstrip("/")
+
+
+def _load_resume_links(path: str) -> set[str]:
+    """Path-keys of match links already captured in a ``--resume-from`` archive (a
+    JSON array of fixture records, each with a ``match_link``). A missing or
+    unreadable file yields the empty set, so a first pass resumes nothing and
+    scrapes everything. Used to skip already-archived fixtures on capture-once
+    targets."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    out: set[str] = set()
+    for rec in data:
+        if isinstance(rec, dict):
+            link = rec.get("match_link")
+            if isinstance(link, str) and link.strip():
+                out.add(_url_path_key(link))
+    return out
 
 
 @dataclass
@@ -88,6 +111,7 @@ class OddsPortalScraper(BaseScraper):
         request_delay: float = DEFAULT_REQUEST_DELAY_S,
         concurrent_scraping_task: int = 3,
         incremental_path: str | None = None,
+        resume_from: str | None = None,
     ) -> ScrapeResult:
         """
         Scrapes historical odds data.
@@ -141,11 +165,35 @@ class OddsPortalScraper(BaseScraper):
         if link_result.failed_pages:
             self.logger.warning(f"Failed to collect links from pages: {link_result.failed_pages}")
 
+        # Resume cursor (capture-once targets): drop links the ``resume_from`` archive
+        # already holds, so each pass works the REMAINING fixtures instead of
+        # re-scraping the same prefix every time (and timing out at the same place,
+        # never reaching the tail). It is never set for in-place-refresh targets (a
+        # running tournament), which must re-scrape to turn pre-match into closing odds.
+        skipped_resume = 0
+        if resume_from:
+            already = _load_resume_links(resume_from)
+            if already:
+                discovered = len(link_result.links)
+                link_result.links = [u for u in link_result.links if _url_path_key(u) not in already]
+                skipped_resume = discovered - len(link_result.links)
+                self.logger.info(
+                    f"Resume: skipping {skipped_resume}/{discovered} already-archived "
+                    f"links (resume_from={resume_from})."
+                )
+                # Discovery found links but the archive already holds every one of them:
+                # nothing new this pass. Return a FLAGGED no-op (total_urls=0,
+                # skipped_resume>0) so the caller distinguishes "caught up" from a
+                # genuine empty/failed scrape (discovered==0).
+                if discovered > 0 and not link_result.links:
+                    self.logger.info("Resume: all discovered links already archived; nothing to do.")
+                    return ScrapeResult(stats=ScrapeStats(skipped_resume=skipped_resume))
+
         # Extract odds from all collected links
         self.logger.info("Step 3: Extracting odds from collected match links...")
         self.logger.info(f"Total unique matches to process: {len(link_result.links)}")
 
-        return await self.extract_match_odds(
+        result = await self.extract_match_odds(
             sport=sport,
             match_links=link_result.links,
             markets=markets,
@@ -158,6 +206,8 @@ class OddsPortalScraper(BaseScraper):
             request_delay=request_delay,
             incremental_path=incremental_path,
         )
+        result.stats.skipped_resume = skipped_resume
+        return result
 
     async def scrape_upcoming(
         self,
