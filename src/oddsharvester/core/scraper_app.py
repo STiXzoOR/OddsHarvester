@@ -51,6 +51,7 @@ async def run_scraper(
     concurrency_tasks: int = 3,
     include_started: bool = False,
     use_api_listing: bool | None = None,
+    incremental_path: str | None = None,
 ) -> ScrapeResult | None:
     """
     Runs the scraping process and handles execution.
@@ -168,6 +169,7 @@ async def run_scraper(
                     period=period_enum,
                     request_delay=request_delay,
                     concurrent_scraping_task=concurrency_tasks,
+                    incremental_path=incremental_path,
                 )
             else:
                 return await _scrape_multiple_leagues(

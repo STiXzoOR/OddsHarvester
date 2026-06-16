@@ -45,6 +45,31 @@ from oddsharvester.utils.constants import (
 from oddsharvester.utils.odds_format_enum import OddsFormat
 from oddsharvester.utils.utils import clean_html_text
 
+_checkpoint_logger = logging.getLogger("IncrementalCheckpoint")
+
+
+def _write_json_array_atomic(path: str, records: list) -> None:
+    """Write ``records`` as a JSON array to ``path`` atomically (tmp + os.replace,
+    so a crash mid-write never leaves a truncated file a reader would choke on).
+
+    This is the per-fixture checkpoint behind ``extract_match_odds``'s incremental
+    output: the historic scrape holds every match in memory and only persists at
+    the very END, so a timeout/crash mid-pass loses the whole partial pass. Writing
+    the running array after each fixture means an interrupted pass keeps the matches
+    it already scraped. Best-effort — a checkpoint write must never sink the scrape,
+    so any error is logged and swallowed (the final store_data is still authoritative
+    on a clean finish)."""
+    try:
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(records, fh)
+        os.replace(tmp, path)
+    except Exception as exc:  # safety net — a checkpoint write must never fail the scrape
+        _checkpoint_logger.warning(f"Incremental checkpoint write to {path} failed: {exc}")
+
+
 _MONTH_ABBREV_TO_NUM = {
     "jan": 1,
     "feb": 2,
@@ -563,6 +588,7 @@ class BaseScraper:
         period: Enum | None = None,
         retry_config: RetryConfig | None = None,
         request_delay: float = DEFAULT_REQUEST_DELAY_S,
+        incremental_path: str | None = None,
     ) -> ScrapeResult:
         """
         Extract odds for a list of match links concurrently.
@@ -587,6 +613,13 @@ class BaseScraper:
 
         result = ScrapeResult(stats=ScrapeStats(total_urls=len(match_links)))
         semaphore = asyncio.Semaphore(concurrent_scraping_task)
+        # Incremental checkpoint (opt-in via ``incremental_path``): persist each
+        # fixture's odds to a JSON array AS it completes, so a timeout/crash mid-pass
+        # keeps the matches already scraped instead of losing the whole pass (the
+        # final store_data only fires after every match returns). Off by default —
+        # behaviour is byte-identical when ``incremental_path`` is None.
+        checkpoint_lock = asyncio.Lock()
+        checkpointed: list[dict[str, Any]] = []
 
         if retry_config is None:
             retry_config = RetryConfig(
@@ -637,6 +670,10 @@ class BaseScraper:
 
                     if retry_result.success and retry_result.result is not None:
                         self.logger.info(f"Successfully scraped match link: {link} (attempts: {retry_result.attempts})")
+                        if incremental_path:
+                            async with checkpoint_lock:
+                                checkpointed.append(retry_result.result)
+                                _write_json_array_atomic(incremental_path, list(checkpointed))
                         return (link, retry_result.result, None)
                     else:
                         # Scraping failed after retries

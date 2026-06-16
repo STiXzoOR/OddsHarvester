@@ -39,6 +39,19 @@ def historic(ctx, **kwargs):
     season = kwargs.get("season")
     sport_value = sport.value if isinstance(sport, Sport) else sport
 
+    # Crash-safe incremental output: persist each fixture to --output AS it is
+    # scraped, so a timeout/crash mid-pass keeps its partial progress instead of
+    # losing the whole pass (the final store_data only fires after every match
+    # returns). Only for local JSON output (the checkpoint writes a JSON array);
+    # other storage/format combos fall back to the END-only write unchanged.
+    storage_str = storage.value if storage else "local"
+    format_str = storage_format.value if storage_format else "json"
+    incremental_path = (
+        kwargs.get("file_path")
+        if storage_str == "local" and format_str == "json" and kwargs.get("file_path")
+        else None
+    )
+
     try:
         scraped_data = asyncio.run(
             run_scraper(
@@ -66,6 +79,7 @@ def historic(ctx, **kwargs):
                 request_delay=kwargs.get("request_delay", 1.0),
                 concurrency_tasks=kwargs.get("concurrency_tasks", 3),
                 use_api_listing=kwargs.get("use_api_listing"),
+                incremental_path=incremental_path,
             )
         )
 

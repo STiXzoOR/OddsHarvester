@@ -922,6 +922,62 @@ async def test_extract_match_odds(setup_base_scraper_mocks):
 
 
 @pytest.mark.asyncio
+async def test_extract_match_odds_incremental_checkpoint(setup_base_scraper_mocks, tmp_path):
+    """With incremental_path set, each scraped fixture is persisted to a JSON array
+    AS it completes — so a crash mid-pass keeps the partial progress (the END-only
+    store_data never fires on a crash)."""
+    import json
+
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    scraper._scrape_match_data = AsyncMock(side_effect=[{"match": "data1"}, {"match": "data2"}])
+    out = tmp_path / "partial.json"
+    match_links = ["https://oddsportal.com/match1", "https://oddsportal.com/match2"]
+
+    async def mock_gather(*args):
+        results = []
+        for task in args:
+            results.append(await task() if callable(task) else await task)
+        return results
+
+    with patch("asyncio.gather", side_effect=mock_gather):
+        result = await scraper.extract_match_odds(
+            sport="football", match_links=match_links, markets=["1x2"], incremental_path=str(out)
+        )
+
+    assert len(result.success) == 2
+    assert out.exists()  # the crash-safe checkpoint landed
+    saved = json.loads(out.read_text())
+    assert len(saved) == 2
+    assert {"match": "data1"} in saved
+    assert {"match": "data2"} in saved
+
+
+@pytest.mark.asyncio
+async def test_extract_match_odds_no_checkpoint_by_default(setup_base_scraper_mocks, tmp_path):
+    """Default (incremental_path=None) writes no checkpoint — the END-only path is
+    byte-identical to before."""
+    mocks = setup_base_scraper_mocks
+    scraper = mocks["scraper"]
+    scraper._scrape_match_data = AsyncMock(side_effect=[{"match": "data1"}])
+    out = tmp_path / "partial.json"
+
+    async def mock_gather(*args):
+        results = []
+        for task in args:
+            results.append(await task() if callable(task) else await task)
+        return results
+
+    with patch("asyncio.gather", side_effect=mock_gather):
+        result = await scraper.extract_match_odds(
+            sport="football", match_links=["https://oddsportal.com/m1"], markets=["1x2"]
+        )
+
+    assert len(result.success) == 1
+    assert not out.exists()
+
+
+@pytest.mark.asyncio
 async def test_scrape_match_data(setup_base_scraper_mocks):
     """Test scraping data for a specific match."""
     mocks = setup_base_scraper_mocks
