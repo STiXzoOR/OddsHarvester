@@ -162,6 +162,7 @@ async def test_scrape_historic(url_builder_mock, setup_scraper_mocks):
         bookies_filter=ANY,
         period=ANY,
         request_delay=ANY,
+        incremental_path=None,
     )
 
     # Verify the result is a ScrapeResult

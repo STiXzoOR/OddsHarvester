@@ -88,6 +88,7 @@ async def test_run_scraper_historic(
         period=ANY,
         request_delay=ANY,
         concurrent_scraping_task=ANY,
+        incremental_path=None,
     )
 
     scraper_mock.stop_playwright.assert_called_once()

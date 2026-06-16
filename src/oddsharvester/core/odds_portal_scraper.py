@@ -87,6 +87,7 @@ class OddsPortalScraper(BaseScraper):
         period: Enum | None = None,
         request_delay: float = DEFAULT_REQUEST_DELAY_S,
         concurrent_scraping_task: int = 3,
+        incremental_path: str | None = None,
     ) -> ScrapeResult:
         """
         Scrapes historical odds data.
@@ -155,6 +156,7 @@ class OddsPortalScraper(BaseScraper):
             bookies_filter=bookies_filter,
             period=period,
             request_delay=request_delay,
+            incremental_path=incremental_path,
         )
 
     async def scrape_upcoming(
