@@ -475,8 +475,16 @@ class OddsPortalScraper(BaseScraper):
             max_pages=max_pages,
             request_delay=request_delay,
         )
+        # The feed yields ROOT-RELATIVE match paths (e.g. "/football/h2h/a/b/#id").
+        # The per-match scraper navigates each with Page.goto, which rejects a bare
+        # path as an "invalid URL" — so make them ABSOLUTE the same way the browser
+        # link path does ("{base_url or ODDSPORTAL_BASE_URL}{href}"). Without this,
+        # every API-listed match failed navigation (observed live 2026-06-21:
+        # "Cannot navigate to invalid URL", 50/50 permanent).
+        origin = self.base_url or ODDSPORTAL_BASE_URL
+        links = [link if link.startswith("http") else f"{origin}{link}" for link in api_result.links]
         return LinkCollectionResult(
-            links=api_result.links,
+            links=links,
             successful_pages=api_result.successful_pages,
             failed_pages=list(api_result.failed_pages or []),
         )

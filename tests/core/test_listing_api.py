@@ -102,6 +102,23 @@ def test_row_to_match_link_prefers_direct_url_relative_and_absolute() -> None:
     )
 
 
+def test_row_to_match_link_preserves_h2h_match_id_fragment() -> None:
+    # h2h match pages carry the match id in the fragment; it MUST survive, after
+    # the trailing slash and WITHOUT a slash of its own — the canonical DOM shape
+    # the per-match scraper navigates to. (Regression: the old code appended the
+    # slash past the fragment -> ".../#id/", corrupting the hash so no odds loaded;
+    # observed live as 50/50 "invalid URL" navigation failures, 2026-06-21.)
+    assert (
+        api.row_to_match_link({"url": "/football/h2h/cape-verde-MocyWdm7/uruguay-xMk44orG/#4pPp9nn3"})
+        == "/football/h2h/cape-verde-MocyWdm7/uruguay-xMk44orG/#4pPp9nn3"
+    )
+    # absolute form with a fragment normalises identically
+    assert (
+        api.row_to_match_link({"url": "https://www.oddsportal.com/football/h2h/a-x/b-y/#Zz9MtchId"})
+        == "/football/h2h/a-x/b-y/#Zz9MtchId"
+    )
+
+
 def test_row_to_match_link_rejects_non_match_anchors() -> None:
     assert api.row_to_match_link({"url": "/football/cyprus/cyprus-league/standings/"}) is None
     assert api.row_to_match_link({"url": "/football/cyprus/cyprus-league-2024-2025/"}) is None

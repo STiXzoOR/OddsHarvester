@@ -191,11 +191,20 @@ def row_to_match_link(row: dict) -> str | None:
         val = row.get(key)
         if not val or not isinstance(val, str):
             continue
-        path = urlsplit(val).path if val.startswith("http") else val
+        parts = urlsplit(val)
+        path = parts.path
         if not path.startswith("/"):
             path = "/" + path
-        if _MATCH_PATH_RE.match(path):
-            return path if path.endswith("/") else path + "/"
+        if not _MATCH_PATH_RE.match(path):
+            continue
+        if not path.endswith("/"):
+            path += "/"
+        # h2h match pages carry the match id in the URL FRAGMENT ("…/b-id/#<id>");
+        # the SPA selects the specific match by that hash, so it must be preserved
+        # — appended AFTER the path's trailing slash, never given a slash of its own.
+        # (The old ``path + "/"`` ran past the fragment to ``…#<id>/``, corrupting
+        # the hash so the page loaded no odds.)
+        return f"{path}#{parts.fragment}" if parts.fragment else path
     return None
 
 
